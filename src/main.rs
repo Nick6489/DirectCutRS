@@ -114,7 +114,29 @@ fn main() -> ExitCode {
         let session = session.clone();
         move || editor::paste_files_from_clipboard(start, &session)
     });
-    menu_exit.on_click(move || start.close());
+    // Exit, and closing the opening window, end the application: every
+    // editor window is asked to close first, with its own prompt for
+    // unsaved edits, and a Cancel there keeps everything open. Closing only
+    // the opening window would strand Trim Archive, clipboard opening, and
+    // About, which live nowhere else.
+    menu_exit.on_click({
+        let session = session.clone();
+        move || {
+            if session.close_editors() {
+                App::quit();
+            }
+        }
+    });
+    start.on_close({
+        let session = session.clone();
+        move || {
+            let close = session.close_editors();
+            if close {
+                App::quit();
+            }
+            close
+        }
+    });
 
     start.set_size(420, 160);
     start.show();
@@ -214,11 +236,23 @@ fn print_analysis_usage() {
     );
 }
 
+/// One open editor window, as the opening window and the other editors see
+/// it.
+struct OpenEditor {
+    window: Window,
+    /// The file the window opened, which no other window may save over.
+    source: PathBuf,
+    /// Ask the window to close, with its own prompt for unsaved edits; true
+    /// when it closed.
+    close: Rc<dyn Fn() -> bool>,
+}
+
 #[derive(Clone, Default)]
 struct Session {
     clipboard: Rc<RefCell<Option<Clipboard>>>,
     documents: Rc<Cell<usize>>,
     settings: Rc<RefCell<settings::AppSettings>>,
+    editors: Rc<RefCell<Vec<OpenEditor>>>,
 }
 
 impl Session {
@@ -230,7 +264,34 @@ impl Session {
             clipboard: Rc::new(RefCell::new(None)),
             documents: Rc::new(Cell::new(0)),
             settings: Rc::new(RefCell::new(settings)),
+            editors: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    /// Ask every open editor window to close, in the order they opened. The
+    /// first one that stays open (the user cancelled, or it is busy saving)
+    /// ends the round, and false is returned.
+    fn close_editors(&self) -> bool {
+        // The list is not borrowed while a window asks its questions: other
+        // windows read it during a save.
+        let open: Vec<_> = self
+            .editors
+            .borrow()
+            .iter()
+            .filter(|editor| editor.window.is_alive())
+            .map(|editor| (editor.window, editor.close.clone()))
+            .collect();
+        let mut all = true;
+        for (window, close) in open {
+            if window.is_alive() && !close() {
+                all = false;
+                break;
+            }
+        }
+        self.editors
+            .borrow_mut()
+            .retain(|editor| editor.window.is_alive());
+        all
     }
 
     fn opening_document(&self) -> OpenDocument {

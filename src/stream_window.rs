@@ -109,6 +109,7 @@ pub fn trim_window(_parent: Window, initial: Option<PathBuf>, session: Session) 
         open,
         session,
         entries: Vec::new(),
+        loaded: None,
         result: None,
         receiver: None,
         timer: None,
@@ -127,6 +128,29 @@ pub fn trim_window(_parent: Window, initial: Option<PathBuf>, session: Session) 
         state.borrow_mut().load(&path);
     }
 
+    {
+        // Editing the path makes the title lists stale: they belong to the
+        // file that was loaded, so Trim is held until the new path is loaded.
+        let state = state.clone();
+        file.on_change(move |text| {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.path_edited(text);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        file.on_activate(move || {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                let text = state.file.text();
+                let path = typed_path(&text);
+                if path.as_os_str().is_empty() {
+                    return;
+                }
+                state.load(&path);
+            }
+        });
+    }
     {
         let state = state.clone();
         browse.on_click(move || {
@@ -195,31 +219,71 @@ struct TrimUi {
     open: Button,
     session: Session,
     entries: Vec<(f64, String)>,
+    /// The archive whose titles fill the lists, and the only file Trim acts
+    /// on. `None` while no CUE sheet is loaded or the path was edited since.
+    loaded: Option<PathBuf>,
     result: Option<TrimResult>,
     receiver: Option<Receiver<std::result::Result<TrimResult, String>>>,
     timer: Option<Timer>,
 }
 
+/// A path typed or pasted into the archive field: surrounding whitespace
+/// and the quotes Explorer's Copy as Path adds are not part of it.
+fn typed_path(text: &str) -> PathBuf {
+    PathBuf::from(text.trim().trim_matches('"').trim())
+}
+
 impl TrimUi {
-    fn load(&mut self, path: &Path) {
-        self.file.set_text(&path.to_string_lossy());
-        self.result = None;
-        park_focus_before_disable(*self.open, *self.file);
+    /// The archive field changed by hand. Once it no longer names the loaded
+    /// archive, its titles are cleared so they cannot be applied to another
+    /// file, and Enter loads the new one.
+    fn path_edited(&mut self, text: &str) {
+        let same = self
+            .loaded
+            .as_deref()
+            .is_some_and(|loaded| loaded == typed_path(text));
+        if same {
+            return;
+        }
+        if self.loaded.take().is_some() || !self.entries.is_empty() {
+            self.clear_titles();
+        }
+        self.info
+            .set_text("Press Enter to load the titles for this archive, or choose Browse.");
+    }
 
+    fn clear_titles(&mut self) {
         park_focus_before_disable(*self.trim, *self.file);
-
         self.entries.clear();
         self.first.set_items::<&str>(&[]);
         self.last.set_items::<&str>(&[]);
+    }
+
+    fn load(&mut self, path: &Path) {
+        self.file.set_text(&path.to_string_lossy());
+        self.result = None;
+        self.loaded = None;
+        park_focus_before_disable(*self.open, *self.file);
+        self.clear_titles();
+        let message = self.read_titles(path);
+        self.info.set_text(&message);
+        crate::announce::announce(&message);
+    }
+
+    /// Fill the title lists from the CUE sheet beside `path`, and say what
+    /// happened.
+    fn read_titles(&mut self, path: &Path) -> String {
         let cue = path.with_extension("cue");
+        if !path.is_file() {
+            return format!("{} was not found.", path.display());
+        }
         if !cue.exists() {
-            self.info.set_text(&format!(
+            return format!(
                 "No matching CUE sheet was found next to {}.",
                 path.file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
-            ));
-            return;
+            );
         }
         match stream::read_cue(&cue) {
             Ok(entries) if !entries.is_empty() => {
@@ -233,7 +297,11 @@ impl TrimUi {
                             "{:02}  {}  {}",
                             index + 1,
                             stream::cue_time(*seconds),
-                            title
+                            if title.trim().is_empty() {
+                                "Untitled"
+                            } else {
+                                title
+                            }
                         )
                     })
                     .collect();
@@ -242,17 +310,14 @@ impl TrimUi {
                 self.first.set_selected(Some(0));
                 self.last.set_selected(Some(items.len() - 1));
                 self.trim.set_enabled(true);
-                self.info.set_text(&format!(
+                self.loaded = Some(path.to_path_buf());
+                format!(
                     "{} title(s) found. The trim ends at the next title after the one selected as last.",
                     items.len()
-                ));
+                )
             }
-            Ok(_) => self
-                .info
-                .set_text("The CUE sheet contains no track entries."),
-            Err(error) => self
-                .info
-                .set_text(&format!("Could not read the CUE sheet. {error}")),
+            Ok(_) => "The CUE sheet contains no track entries.".into(),
+            Err(error) => format!("Could not read the CUE sheet. {error}"),
         }
     }
 
@@ -260,7 +325,15 @@ impl TrimUi {
         if self.receiver.is_some() {
             return;
         }
-        let path = PathBuf::from(self.file.text());
+        // Trim acts on the archive whose titles are listed, never on a path
+        // typed since: the chosen title numbers belong to that archive.
+        let Some(path) = self.loaded.clone() else {
+            show_error(
+                self.window,
+                "Load an archive first: press Enter in the archive field, or choose Browse.",
+            );
+            return;
+        };
         if !path.is_file() {
             show_error(self.window, "Choose an existing archived MP3 file.");
             return;
@@ -312,13 +385,15 @@ impl TrimUi {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
-                self.trim.set_enabled(true);
+                self.trim.set_enabled(self.loaded.is_some());
                 show_error(self.window, "The trim worker stopped without a result.");
                 return;
             }
         };
         self.receiver = None;
-        self.trim.set_enabled(true);
+        // The path may have been edited while the trim ran; Trim comes back
+        // only for a loaded archive.
+        self.trim.set_enabled(self.loaded.is_some());
         match result {
             Ok(result) => {
                 let mut message = format!(
@@ -349,6 +424,7 @@ impl TrimUi {
                     message.push_str(warning);
                 }
                 self.info.set_text(&message);
+                crate::announce::announce(&message);
                 self.open.set_enabled(true);
                 self.result = Some(result);
             }

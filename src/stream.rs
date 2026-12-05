@@ -114,23 +114,92 @@ fn persist_cue(
     Ok(())
 }
 
+/// The text of a CUE sheet. Sheets are UTF-8 (with or without a byte order
+/// mark) when written here, but rippers and loggers commonly write the
+/// Windows ANSI code page; a sheet that is not valid UTF-8 is read as
+/// Windows-1252 rather than refused, so its titles keep their accents.
+fn cue_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&byte| windows_1252(byte)).collect(),
+    }
+}
+
+/// One Windows-1252 byte as a character. 0x80–0x9F hold the code page's
+/// punctuation and letters; its five unassigned bytes map to the C1 control
+/// of the same value, the way Windows itself converts them.
+fn windows_1252(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 /// Read the track titles and start times from a CUE sheet written here or by
 /// the Stream Title Logger.
+///
+/// Each `TRACK` collects its own `TITLE` and `INDEX 01`, in whichever order
+/// they appear, so a track without a title is kept (with an empty title, which
+/// the editor shows as Untitled) and the sheet-level `TITLE` (the album or
+/// show name, before the first `TRACK`) never names a track. A sheet with no
+/// `TRACK` lines at all is read as `TITLE` and `INDEX 01` pairs.
 pub fn read_cue(path: &Path) -> io::Result<Vec<(f64, String)>> {
-    let text = fs::read_to_string(path)?;
+    #[derive(Default)]
+    struct Track {
+        title: Option<String>,
+        start: Option<f64>,
+    }
+    fn finish(track: Option<Track>, entries: &mut Vec<(f64, String)>) {
+        if let Some(Track {
+            title,
+            start: Some(start),
+        }) = track
+        {
+            entries.push((start, title.unwrap_or_default()));
+        }
+    }
+
+    let text = cue_text(&fs::read(path)?);
     let mut entries = Vec::new();
-    let mut title: Option<String> = None;
+    let mut track: Option<Track> = None;
+    // A title outside any TRACK: the sheet's own title, or, in a sheet
+    // without TRACK lines, the title of the next INDEX 01.
+    let mut loose_title: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
         let upper = line.to_ascii_uppercase();
-        if upper.starts_with("TITLE ") {
-            title = Some(line[6..].trim().trim_matches('"').to_string());
+        if upper == "TRACK" || upper.starts_with("TRACK ") {
+            finish(track.take(), &mut entries);
+            track = Some(Track::default());
+            loose_title = None;
+        } else if upper.starts_with("TITLE ") {
+            let title = line[6..].trim().trim_matches('"').to_string();
+            match &mut track {
+                Some(track) => track.title = Some(title),
+                None => loose_title = Some(title),
+            }
         } else if upper.starts_with("INDEX 01 ")
-            && let (Some(title), Some(seconds)) = (title.take(), cue_seconds(&line[9..]))
+            && let Some(seconds) = cue_seconds(&line[9..])
         {
-            entries.push((seconds, title));
+            match &mut track {
+                Some(track) => {
+                    track.start.get_or_insert(seconds);
+                }
+                None => {
+                    if let Some(title) = loose_title.take() {
+                        entries.push((seconds, title));
+                    }
+                }
+            }
         }
     }
+    finish(track, &mut entries);
     Ok(entries)
 }
 
@@ -437,6 +506,57 @@ mod tests {
         assert_eq!(entries[0], (0.0, "First 'song'".into()));
         // CUE stores 75 frames per second, so compare within one frame.
         assert!((entries[1].0 - 61.5).abs() < 1.0 / 75.0);
+    }
+
+    fn read_text(text: &[u8]) -> Vec<(f64, String)> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sheet.cue");
+        fs::write(&path, text).unwrap();
+        read_cue(&path).unwrap()
+    }
+
+    #[test]
+    fn untitled_tracks_are_kept_and_the_sheet_title_names_none() {
+        let entries = read_text(
+            b"TITLE \"My Album\"\nFILE \"a.mp3\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 01:00:00\n  TRACK 03 AUDIO\n    TITLE \"Three\"\n    INDEX 01 02:00:00\n",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                (0.0, String::new()),
+                (60.0, String::new()),
+                (120.0, "Three".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_title_after_its_index_stays_with_its_track() {
+        let entries = read_text(
+            b"FILE \"c.mp3\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n    TITLE \"One\"\n  TRACK 02 AUDIO\n    INDEX 00 00:59:00\n    INDEX 01 01:00:00\n    TITLE \"Two\"\n",
+        );
+        assert_eq!(entries, vec![(0.0, "One".into()), (60.0, "Two".into())]);
+    }
+
+    #[test]
+    fn windows_1252_and_byte_order_marked_sheets_are_read() {
+        let mut ansi = b"FILE \"b.mp3\" MP3\n  TRACK 01 AUDIO\n    TITLE \"Caf".to_vec();
+        ansi.extend_from_slice(b"\xE9 \x93live\x94\"\n    INDEX 01 00:00:00\n");
+        assert_eq!(read_text(&ansi), vec![(0.0, "Café “live”".into())]);
+
+        let marked =
+            "\u{feff}TITLE \"Show\"\n  TRACK 01 AUDIO\n    TITLE \"Café\"\n    INDEX 01 00:00:00\n";
+        assert_eq!(read_text(marked.as_bytes()), vec![(0.0, "Café".into())]);
+    }
+
+    #[test]
+    fn sheets_without_track_lines_read_as_title_index_pairs() {
+        let entries =
+            read_text(b"TITLE \"First\"\nINDEX 01 00:00:00\nTITLE \"Second\"\nINDEX 01 00:10:00\n");
+        assert_eq!(
+            entries,
+            vec![(0.0, "First".into()), (10.0, "Second".into())]
+        );
     }
 
     #[test]

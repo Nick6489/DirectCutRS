@@ -12,7 +12,7 @@ use std::{
 use rungui::*;
 
 use crate::{
-    OpenDocument, Session, announce,
+    OpenDocument, OpenEditor, Session, announce,
     audio::{self, Playback, SaveProgress},
     codec,
     codec::{Clipboard, Frames, Info, Timeline},
@@ -265,6 +265,16 @@ fn frames_per_second(format: Info) -> usize {
 /// maximum in 0.25x steps.
 fn speed_steps() -> impl Iterator<Item = f32> {
     (0..16).map(|step| SPEED_MIN + 0.25 * step as f32)
+}
+
+/// A playback speed read from `settings.toml`, which can be edited by hand:
+/// a value that is not a number becomes 1.00x, and anything else is brought
+/// into range and onto the 0.25x steps the Transport menu offers.
+fn saved_speed(speed: f32) -> f32 {
+    if !speed.is_finite() {
+        return 1.0;
+    }
+    (speed.clamp(SPEED_MIN, SPEED_MAX) * 4.0).round() / 4.0
 }
 
 /// The number of frames in a scrub snippet: about 0.1 seconds, at least one.
@@ -1343,7 +1353,6 @@ const HOTKEY_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+I", "Analyze the source MP3 without modifying it"),
             ("Ctrl+W", "Close the window"),
             ("F6", "Open the timeline status"),
-            ("F1", "Open the keyboard shortcuts message"),
             (
                 "F1 or Help > Keyboard Shortcuts",
                 "Show this list as a reviewable document with Save Report",
@@ -1503,8 +1512,10 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
         timeline: timeline_strip,
         freeze_status: false,
         device: playback_defaults.device,
-        speed: playback_defaults.speed,
-        scrub_step: playback_defaults.scrub_step.max(1),
+        speed: saved_speed(playback_defaults.speed),
+        scrub_step: playback_defaults
+            .scrub_step
+            .clamp(1, frames_per_second(format)),
         scrub_loop: playback_defaults.scrub_loop,
         resume_after_scrub: playback_defaults.resume_after_scrub,
         announce_titles: false,
@@ -1529,6 +1540,30 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
             }
         }
     });
+    {
+        // The opening window's Exit closes this window through the same
+        // checks as Ctrl+W, and other windows refuse to save over its source.
+        let weak = Rc::downgrade(&editor);
+        let state = editor.borrow();
+        let source = state.path.clone();
+        let mut editors = state.session.editors.borrow_mut();
+        editors.retain(|open| open.window.is_alive());
+        editors.push(OpenEditor {
+            window,
+            source,
+            close: Rc::new(move || {
+                let Some(editor) = weak.upgrade() else {
+                    return true;
+                };
+                let close = can_close(&editor);
+                if close {
+                    timer.stop();
+                    window.close();
+                }
+                close
+            }),
+        });
+    }
     use Command::*;
     let add = |menu: Menu, label: &str, shortcut: &str, command: Command| {
         let item = MenuItem::new(menu, label);
@@ -1818,9 +1853,17 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     read_status.focus();
 }
 
+/// Whether the window may close now. Unsaved edits are offered a save first:
+/// Yes saves (to the remembered destination, or asks for one) and closes
+/// only when the save completed; No discards; Cancel keeps the window.
 fn can_close(editor: &RefCell<Editor>) -> bool {
-    let (window, busy, message, dirty) = {
-        let mut editor = editor.borrow_mut();
+    // A window busy in one of its own dialogs cannot be asked from outside
+    // (the opening window's Exit); the dialog it shows comes first.
+    let Ok(mut state) = editor.try_borrow_mut() else {
+        return false;
+    };
+    let (window, busy, message, dirty, title) = {
+        let editor = &mut *state;
         editor.poll_save();
         let message = if editor.insert.is_some() {
             "Audio is being read for insertion. Close this window after it finishes."
@@ -1835,23 +1878,45 @@ fn can_close(editor: &RefCell<Editor>) -> bool {
                 || editor.insert.is_some(),
             message,
             editor.dirty(),
+            name(editor.destination.as_deref().unwrap_or(&editor.path)),
         )
     };
+    drop(state);
     if busy {
         show_error(window, message);
         return false;
     }
-    !dirty || {
-        let focus = focus::capture(window);
-        let answer = message_box(
-            Some(window),
-            MessageKind::Warning,
-            Buttons::OkCancel,
-            "Discard unsaved edits?",
-            "Close this window and discard unsaved edits?",
-        );
-        focus::restore(focus, &window);
-        answer == Answer::Ok
+    if !dirty {
+        return true;
+    }
+    let focus = focus::capture(window);
+    let answer = message_box(
+        Some(window),
+        MessageKind::Warning,
+        Buttons::YesNoCancel,
+        "Save edits?",
+        &format!(
+            "{title} has unsaved edits. Save them before closing?\r\n\r\nYes saves, No discards the edits, and Cancel keeps the window open."
+        ),
+    );
+    focus::restore(focus, &window);
+    match answer {
+        Answer::No => true,
+        Answer::Yes => {
+            let Ok(mut state) = editor.try_borrow_mut() else {
+                return false;
+            };
+            if let Err(error) = state.save(false) {
+                drop(state);
+                show_error(window, &error.to_string());
+                return false;
+            }
+            // A cancelled file dialog, a failed save, or a CUE sheet that
+            // could not be written all leave the edits unsaved, and the
+            // window stays open with the reason in its status.
+            state.save.is_none() && !state.dirty()
+        }
+        _ => false,
     }
 }
 
@@ -2796,6 +2861,27 @@ impl Editor {
                 "Choose a different file name. DirectCut does not overwrite the source CUE sheet."
                     .into(),
             );
+        }
+        // The same protection covers the files other editor windows opened.
+        for open in self.session.editors.borrow().iter() {
+            if open.window == self.window || !open.window.is_alive() {
+                continue;
+            }
+            if same_path(path, &open.source) {
+                return Err(format!(
+                    "Choose a different file name. {} is open in another DirectCut window, and DirectCut does not overwrite an opened source.",
+                    name(&open.source)
+                )
+                .into());
+            }
+            let other_cue = open.source.with_extension("cue");
+            if same_path(&path.with_extension("cue"), &other_cue) && other_cue.exists() {
+                return Err(format!(
+                    "Choose a different file name. Saving here would replace {}, the CUE sheet of a file open in another DirectCut window.",
+                    name(&other_cue)
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -3975,8 +4061,18 @@ impl Editor {
                 self.speak(&message);
             }
             SelectAll => {
-                self.edit.start = Some(0);
-                self.edit.end = Some(self.edit.frames.len());
+                let total = self.edit.frames.len();
+                self.title_anchor = None;
+                self.freeze_status = false;
+                if total == 0 {
+                    self.activity = "The timeline is empty; there is nothing to select.".into();
+                    let message = self.activity.clone();
+                    self.speak(&message);
+                } else {
+                    self.edit.start = Some(0);
+                    self.edit.end = Some(total);
+                    self.report_selection();
+                }
             }
             SelectToFileStart | SelectToFileEnd => {
                 let position = self.position();
@@ -4075,19 +4171,52 @@ impl Editor {
                 let message = self.activity.clone();
                 self.speak(&message);
             }
-            Undo => {
-                if let Some(edit) = self.undo.pop() {
+            Undo | Redo => {
+                let undo = matches!(command, Undo);
+                let available = if undo {
+                    !self.undo.is_empty()
+                } else {
+                    !self.redo.is_empty()
+                };
+                if available {
+                    // Stop first, so the snapshot moving to the other stack
+                    // keeps the playhead where playback had reached.
                     self.stop_here();
                     self.title_anchor = None;
-                    self.redo.push(std::mem::replace(&mut self.edit, edit));
+                    self.freeze_status = false;
                 }
-            }
-            Redo => {
-                if let Some(edit) = self.redo.pop() {
-                    self.stop_here();
-                    self.title_anchor = None;
-                    self.undo.push(std::mem::replace(&mut self.edit, edit));
-                }
+                let (from, to) = if undo {
+                    (&mut self.undo, &mut self.redo)
+                } else {
+                    (&mut self.redo, &mut self.undo)
+                };
+                let message = match from.pop() {
+                    Some(edit) => {
+                        let left = from.len();
+                        to.push(std::mem::replace(&mut self.edit, edit));
+                        let mut message = format!(
+                            "{} an edit. The timeline is {} long.",
+                            if undo { "Undid" } else { "Redid" },
+                            time_text(self.format, self.edit.frames.len())
+                        );
+                        if left == 0 {
+                            message.push_str(if undo {
+                                " Nothing more to undo."
+                            } else {
+                                " Nothing more to redo."
+                            });
+                        }
+                        message
+                    }
+                    None => if undo {
+                        "Nothing to undo."
+                    } else {
+                        "Nothing to redo."
+                    }
+                    .to_string(),
+                };
+                self.activity = message.clone();
+                self.speak(&message);
             }
             PlayStop => {
                 match self.playback.as_ref().map(|p| p.sink.is_paused()) {
@@ -4200,9 +4329,10 @@ mod tests {
         boundary_ask_wanted, cue_entries, cue_titles, expanded_title, export_split_file,
         export_with_cue, frames_per_second, insert_title, is_supported_file, jump_initial_text,
         marker_frame, nearest_title_index, next_title_index, parse_jump, parse_timestamp,
-        previous_title_index, replace_needs_confirm, scrub_snap_frames, scrub_text, shifted_titles,
-        source_at, source_name, sources_in_range, speed_steps, splice_spans, splice_titles,
-        split_ranges, title_at_frame, titles_in_range, unique_split_path, zoomed_scrub_step,
+        previous_title_index, replace_needs_confirm, saved_speed, scrub_snap_frames, scrub_text,
+        shifted_titles, source_at, source_name, sources_in_range, speed_steps, splice_spans,
+        splice_titles, split_ranges, title_at_frame, titles_in_range, unique_split_path,
+        zoomed_scrub_step,
     };
     use crate::codec::{self, Frame, Frames};
     use std::{path::Path, sync::Arc};
@@ -4232,6 +4362,20 @@ mod tests {
                 Path::new(expected)
             );
         }
+    }
+
+    /// A hand-edited speed in settings.toml opens at a speed the Transport
+    /// menu can show.
+    #[test]
+    fn saved_speeds_are_brought_onto_menu_steps() {
+        assert_eq!(saved_speed(1.0), 1.0);
+        assert_eq!(saved_speed(1.6), 1.5);
+        assert_eq!(saved_speed(10.0), 4.0);
+        assert_eq!(saved_speed(0.0), 0.25);
+        assert_eq!(saved_speed(-3.0), 0.25);
+        assert_eq!(saved_speed(f32::NAN), 1.0);
+        assert_eq!(saved_speed(f32::INFINITY), 1.0);
+        assert!(super::speed_steps().any(|step| step == saved_speed(2.37)));
     }
 
     fn marker(frame: usize, title: &str) -> TitleMarker {

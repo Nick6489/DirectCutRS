@@ -63,7 +63,7 @@ A visual timeline shows the playhead, selection markers, and CUE points as the r
 
 ## CUE sheets and track markers
 
-A **CUE sheet** is a text file that identifies where tracks or sections start inside a longer recording. If you open an MP3, MP2, or ADTS AAC file with a matching `.cue` file beside it, DirectCut loads its track titles and start positions. You can also add your own cue points: move to the desired place and press **Ctrl+Shift+N** or the unmodified **S** key. A name prompt opens, with a suggested name based on the current title; a blank name becomes `Untitled`.
+A **CUE sheet** is a text file that identifies where tracks or sections start inside a longer recording. If you open an MP3, MP2, or ADTS AAC file with a matching `.cue` file beside it, DirectCut loads its track titles and start positions. Sheets saved as UTF-8 or in the Windows ANSI code page (Windows-1252) are both read, and a track without a `TITLE` appears as `Untitled`. You can also add your own cue points: move to the desired place and press **Ctrl+Shift+N** or the unmodified **S** key. A name prompt opens, with a suggested name based on the current title; a blank name becomes `Untitled`.
 
 Use **Ctrl+Shift+Left** or **Ctrl+Shift+Right** to move between titles, or **Ctrl+Shift+T** to go to a title by number or part of its name. Title navigation works relative to the title currently containing the playhead. If there is no next title, the playhead doesn't move. **Titles > Read Title List** gives you each title's start and calculated duration. If you want the end of the whole recording, use **Ctrl+End**, not Next Title.
 
@@ -91,7 +91,7 @@ When you save audio with titles, DirectCut writes a matching CUE sheet beside th
 
 ### Trim an archive by title
 
-Use **Trim Archive...** when you have a long MP3 archive with an accompanying CUE sheet and want to retain only a range of tracks. Select the first and last title to keep. DirectCut trims up to the *next* title boundary after your last selection, or to the end of the recording if it was the final title.
+Use **Trim Archive...** when you have a long MP3 archive with an accompanying CUE sheet and want to retain only a range of tracks. Choose the archive with **Browse**, or type or paste its path and press **Enter** to load its titles. Then select the first and last title to keep. DirectCut trims up to the *next* title boundary after your last selection, or to the end of the recording if it was the final title.
 
 The result is a new file such as `show_trimmed.mp3`, with a matching CUE sheet. If the archive name ends in a part number such as `_part3` and there is a compatible `titles.csv` beside it, DirectCut also writes a trimmed title CSV. The original archive stays untouched. If an output name is taken, DirectCut tries a numbered name such as `show_trimmed_2.mp3`. The trim preserves compressed frames without re-encoding them. Because CUE timings are stored at 75 positions per second while MP3 editing uses audio-frame boundaries, the result is frame-accurate rather than sample-accurate.
 
@@ -199,7 +199,8 @@ In an editor window, press **F1** or choose **Help > Keyboard Shortcuts** to rea
 | Keys | Action |
 | --- | --- |
 | Ctrl+O | Open audio in the opening window or an editor window |
-| Ctrl+W in an editor window | Close that editor window |
+| Ctrl+W in an editor window | Close that editor window; unsaved edits can be saved, discarded, or kept open |
+| File > Exit in the opening window | Close every editor window, asking about unsaved edits in each, then quit |
 | Ctrl+V in the opening window | Open audio files copied in File Explorer |
 
 ## Accessibility
