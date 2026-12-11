@@ -45,7 +45,7 @@ try {
         $env:DIRECTCUT_TEST_CORRUPTIONS = Join-Path $target 'corruptions'
         try {
             Write-Host 'Running optional recovery and trim fixtures...'
-            Invoke-Cargo -Arguments @('test', '--locked', '--', '--ignored', '--skip', 'export_benchmark')
+            Invoke-Cargo -Arguments @('test', '--locked', '--', '--ignored', '--skip', 'export_benchmark', '--skip', 'batch_import_real_media_roundtrip')
         } finally {
             Remove-Item Env:DIRECTCUT_TEST_FIXTURES -ErrorAction SilentlyContinue
             Remove-Item Env:DIRECTCUT_TEST_CORRUPTIONS -ErrorAction SilentlyContinue

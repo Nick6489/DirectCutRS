@@ -438,9 +438,7 @@ fn unique_split_path(path: PathBuf) -> PathBuf {
     let extension = path.extension().map_or_else(String::new, |extension| {
         extension.to_string_lossy().into_owned()
     });
-    let parent = path
-        .parent()
-        .map_or_else(|| PathBuf::new(), Path::to_path_buf);
+    let parent = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
     for suffix in 2.. {
         let candidate = parent.join(format!("{stem} {suffix}.{extension}"));
         if !candidate.exists() {
@@ -732,6 +730,9 @@ struct SplitMessage {
 
 struct Opened {
     timeline: Timeline,
+    combined: bool,
+    sources: Vec<(usize, String)>,
+    protected_sources: Vec<ProtectedSource>,
     cue: Option<PathBuf>,
     cue_entries: Vec<(f64, String)>,
     cue_error: Option<String>,
@@ -766,6 +767,7 @@ type SaveMessage = (PathBuf, u64, ExportResult);
 type SelectionMessage = (PathBuf, ExportResult);
 
 struct Editor {
+    protected_sources: Vec<ProtectedSource>,
     window: Window,
     status: Label,
     activity: String,
@@ -877,8 +879,444 @@ pub fn choose_files(parent: Window, session: &Session) {
         .title("Open audio files")
         .filter("Audio", &["mp3", "mp2", "aac"])
         .open_many(Some(parent));
+    if !paths.is_empty() {
+        open_paths(parent, paths, session);
+    }
+}
+
+/// Natural filename ordering, using numeric runs as numbers rather than text.
+/// The original paths remain intact: only the ordering of imports changes.
+fn natural_path_cmp(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let a = name(left).to_lowercase();
+    let b = name(right).to_lowercase();
+    let mut a = a.chars().peekable();
+    let mut b = b.chars().peekable();
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut first = String::new();
+                let mut second = String::new();
+                while a.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    first.push(a.next().unwrap());
+                }
+                while b.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    second.push(b.next().unwrap());
+                }
+                let first_trimmed = first.trim_start_matches('0');
+                let second_trimmed = second.trim_start_matches('0');
+                let cmp = first_trimmed
+                    .len()
+                    .cmp(&second_trimmed.len())
+                    .then_with(|| first_trimmed.cmp(second_trimmed));
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+                // For equal numbers, the shorter spelling comes first.
+                let cmp = first.len().cmp(&second.len());
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let cmp = x.cmp(&y);
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn import_file_id(path: &Path) -> std::io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &mut info) }
+        .map_err(std::io::Error::other)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+/// Preserve file identities at import so moving an input cannot defeat the
+/// source guard or make an unrelated existing export impossible to save.
+#[derive(Clone)]
+struct ProtectedPath {
+    path: PathBuf,
+    #[cfg(windows)]
+    identity: Option<(u32, u64)>,
+}
+
+impl ProtectedPath {
+    fn capture(path: &Path) -> Self {
+        Self {
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+            #[cfg(windows)]
+            identity: import_file_id(path).ok(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> std::io::Result<bool> {
+        if same_path(path, &self.path) {
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if let Some(identity) = self.identity {
+            match import_file_id(path) {
+                Ok(candidate) => return Ok(candidate == identity),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProtectedSource {
+    audio: ProtectedPath,
+    cue: ProtectedPath,
+}
+
+impl ProtectedSource {
+    fn capture(path: &Path) -> Self {
+        Self {
+            audio: ProtectedPath::capture(path),
+            cue: ProtectedPath::capture(&path.with_extension("cue")),
+        }
+    }
+}
+
+fn check_source_destination(path: &Path, sources: &[ProtectedSource]) -> Result<()> {
+    let cue = path.with_extension("cue");
+    for source in sources {
+        if source.audio.matches(path)? || source.cue.matches(&cue)? {
+            return Err(format!("Choose a different file name. DirectCut does not overwrite source audio or CUE sheets: {}.", source.audio.path.display()).into());
+        }
+    }
+    Ok(())
+}
+
+/// Compare components so Disc 2 stays before Disc 10 and tracks from separate
+/// discs never interleave. Within each folder the existing natural order applies.
+fn natural_import_cmp(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let mut left_parts = left.components();
+    let mut right_parts = right.components();
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (Some(a), Some(b)) => {
+                let order = natural_path_cmp(Path::new(a.as_os_str()), Path::new(b.as_os_str()));
+                if order != std::cmp::Ordering::Equal {
+                    return order;
+                }
+            }
+            (None, None) => return left.cmp(right),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+/// Expand folders copied from Explorer without following directory symlinks.
+/// Failed folder reads are reported rather than silently importing a subset.
+#[cfg(test)]
+fn collect_audio_paths(inputs: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
+    collect_audio_paths_cancel(inputs, &std::sync::atomic::AtomicBool::new(false))
+}
+
+fn collect_audio_paths_cancel(
+    inputs: Vec<PathBuf>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<PathBuf>> {
+    fn visit(
+        path: &Path,
+        output: &mut Vec<PathBuf>,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        depth: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("Import cancelled"));
+        }
+        if depth > 32 {
+            return Err(std::io::Error::other("Folder nesting exceeds 32 levels"));
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        // All reparse points, including junctions, are excluded before traversal.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Ok(());
+            }
+        }
+        if metadata.file_type().is_symlink() {
+            return Ok(());
+        }
+        let canonical = fs::canonicalize(path)?;
+        if !seen.insert(canonical) {
+            return Ok(());
+        }
+        if metadata.is_file() && is_supported_file(path) {
+            output.push(path.to_path_buf());
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                visit(&entry?.path(), output, seen, depth + 1, cancelled)?;
+            }
+        }
+        Ok(())
+    }
+    let mut output = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in inputs {
+        visit(&path, &mut output, &mut seen, 0, cancelled)?;
+    }
+    output.sort_by(|a, b| natural_import_cmp(a, b));
+    #[cfg(windows)]
+    {
+        let mut identities = std::collections::HashSet::new();
+        let mut unique = Vec::new();
+        for path in output {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("Import cancelled"));
+            }
+            if identities.insert(import_file_id(&path)?) {
+                unique.push(path);
+            }
+        }
+        output = unique;
+    }
+    Ok(output)
+}
+
+/// Keep the event loop responsive; cancellation discards all worker output.
+fn import_task<T: Send + 'static>(
+    parent: Window,
+    title: &str,
+    work: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Result<T> + Send + 'static,
+) -> Option<Result<T>> {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = cancelled.clone();
+    let (sender, receiver) = mpsc::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("Batch import".into())
+        .spawn(move || {
+            let _ = sender.send(work(worker_cancel));
+        })
+    {
+        return Some(Err(error.into()));
+    }
+    let window = Window::new(title);
+    let column = VBox::new(window);
+    column.set_padding(12);
+    Label::new(
+        column,
+        "Reading files. Cancel stops this import without opening a document.",
+    );
+    let cancel = Button::new(column, "Cancel");
+    cancel.on_click(move || window.hide());
+    window.on_cancel(move || window.hide());
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let timer = Timer::every(50, move || {
+        let value = match receiver.try_recv() {
+            Ok(value) => value,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The import worker stopped.".into()),
+        };
+        *output.borrow_mut() = Some(value);
+        window.hide();
+    });
+    let previous_focus = focus::capture(parent);
+    window.run_modal(Some(parent));
+    timer.stop();
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    window.close();
+    focus::restore(previous_focus, &parent);
+    result.borrow_mut().take()
+}
+
+/// One entry point for Open-many, Explorer clipboard, and future drop handlers.
+fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
+    let _opening = session.opening_document();
+    let Some(result) = import_task(parent, "Inspecting audio folders", move |cancelled| {
+        Ok(collect_audio_paths_cancel(inputs, &cancelled)?)
+    }) else {
+        return;
+    };
+    let paths = match result {
+        Ok(paths) => paths,
+        Err(error) => {
+            show_error(
+                parent,
+                &format!("Could not inspect the selected files or folders. {error}"),
+            );
+            return;
+        }
+    };
+    if paths.is_empty() {
+        show_error(parent, "No MP3, MP2, or AAC files were found.");
+        return;
+    }
+    if paths.len() == 1 {
+        open_file(parent, paths[0].clone(), session);
+        return;
+    }
+    let previous_focus = focus::capture(parent);
+    let answer = message_box(
+        Some(parent),
+        MessageKind::Question,
+        Buttons::YesNoCancel,
+        "Open multiple audio files",
+        &format!(
+            "Found {} supported audio files. Combine them into one editing window with a CUE track for each file?\n\nYes: Combine in natural filename order.\nNo: Open individual windows.\nCancel: Do nothing.\n\nExisting CUE sheets are not imported when combining. Their ordering and titles will be replaced by filename order and one track per file. Directory links and junctions are skipped.\n\nNo original files will be modified.",
+            paths.len()
+        ),
+    );
+    focus::restore(previous_focus, &parent);
+    match answer {
+        Answer::Yes => open_combined(parent, paths, session),
+        Answer::No => {
+            for path in paths {
+                open_file(parent, path, session);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse the complete batch before opening an editor. On format mismatch or
+/// damaged input, abort without creating a partial combined document.
+fn build_combined(paths: &[PathBuf], cancelled: &std::sync::atomic::AtomicBool) -> Result<Opened> {
+    let mut protected_sources = Vec::with_capacity(paths.len());
+    let mut combined: Option<Timeline> = None;
+    let mut sources = Vec::with_capacity(paths.len());
+    let mut cue_entries = Vec::with_capacity(paths.len());
     for path in paths {
-        open_file(parent, path, session);
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Import cancelled".into());
+        }
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut incoming = codec::open(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if incoming.frames.is_empty() || incoming.has_gaps() {
+            return Err(format!("{} has no usable audio or contains damaged/discontinuous audio. Repair it individually before combining.", path.display()).into());
+        }
+        let offset = combined
+            .as_ref()
+            .map_or(0, |timeline| timeline.frames.len());
+        if let Some(ref mut current) = combined {
+            check_splice_format(current.info, incoming.info)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            current.frames.append(&mut incoming.frames);
+        } else {
+            combined = Some(incoming);
+        }
+        let format = combined.as_ref().unwrap().info;
+        protected_sources.push(ProtectedSource::capture(path));
+        sources.push((offset, source_identity(path)));
+        cue_entries.push((frame_seconds(format, offset), FILE_TOKEN.to_string()));
+    }
+    Ok(Opened {
+        timeline: combined.ok_or("No audio files to combine")?,
+        combined: true,
+        protected_sources,
+        sources,
+        cue: None,
+        cue_entries,
+        cue_error: None,
+    })
+}
+
+/// A suggested document name only: combining never creates an audio file.
+fn combined_path(paths: &[PathBuf]) -> PathBuf {
+    fn separator(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '-' | '_' | '.')
+    }
+    fn stem(path: &Path) -> String {
+        let value = path.file_stem().unwrap_or_default().to_string_lossy();
+        let without_number = value.trim_start_matches(|c: char| c.is_ascii_digit());
+        if without_number.starts_with(separator) {
+            without_number.trim_start_matches(separator).to_string()
+        } else {
+            value.into_owned()
+        }
+    }
+    let Some(first) = paths.first() else {
+        return PathBuf::from("Untitled compilation.mp3");
+    };
+    let names: Vec<_> = paths.iter().map(|path| stem(path)).collect();
+    let mut prefix = names[0].clone();
+    for name in &names[1..] {
+        let length: usize = prefix
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        prefix.truncate(length);
+    }
+    // Discard partial words, rather than turning "Winter"/"Winds" into "Win".
+    if names
+        .iter()
+        .any(|name| name.len() > prefix.len() && !name[prefix.len()..].starts_with(separator))
+        && !prefix.ends_with(separator)
+    {
+        prefix.truncate(prefix.rfind(separator).unwrap_or(0));
+    }
+    let prefix = prefix.trim_matches(separator);
+    let meaningful = prefix.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && !matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "track" | "part" | "disc" | "audio"
+        );
+    let mut folder = first.parent();
+    while let Some(parent) = folder {
+        if paths
+            .iter()
+            .all(|path| path.parent().is_some_and(|p| p.starts_with(parent)))
+        {
+            break;
+        }
+        folder = parent.parent();
+    }
+    let folder_name = folder
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy());
+    let title = if meaningful {
+        prefix
+    } else {
+        folder_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Untitled compilation")
+    };
+    let extension = first
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp3");
+    first.with_file_name(format!("{title}.{extension}"))
+}
+
+fn open_combined(parent: Window, paths: Vec<PathBuf>, session: &Session) {
+    let path = combined_path(&paths);
+    let document = session.opening_document();
+    match import_task(parent, "Combining audio files", move |cancelled| {
+        build_combined(&paths, &cancelled)
+    }) {
+        Some(Ok(opened)) => create(path, opened, session.clone(), document),
+        Some(Err(error)) => show_error(parent, &format!("Could not combine files: {error}")),
+        None => {}
     }
 }
 
@@ -890,17 +1328,7 @@ pub fn choose_files(parent: Window, session: &Session) {
 pub fn paste_files_from_clipboard(parent: Window, session: &Session) {
     #[cfg(windows)]
     {
-        let paths: Vec<PathBuf> = clipboard_file_paths()
-            .into_iter()
-            .filter(|path| is_supported_file(path))
-            .collect();
-        if paths.is_empty() {
-            show_error(parent, "No MP3, MP2, or AAC file is on the clipboard.");
-            return;
-        }
-        for path in paths {
-            open_file(parent, path, session);
-        }
+        open_paths(parent, clipboard_file_paths(), session);
     }
     #[cfg(not(windows))]
     {
@@ -989,6 +1417,9 @@ pub fn open_file(parent: Window, path: PathBuf, session: &Session) {
                     }
                     Opened {
                         timeline,
+                        combined: false,
+                        sources: vec![(0, source_identity(&input))],
+                        protected_sources: vec![ProtectedSource::capture(&input)],
                         cue,
                         cue_entries,
                         cue_error,
@@ -1085,6 +1516,10 @@ fn saved_message(path: &Path, outcome: &ExportOutcome) -> String {
 /// markers were expected but none remain, `no_cue_note` explains why nothing
 /// was written, and `obsolete` — a CUE sheet this window wrote earlier at
 /// this destination — is removed so stale markers cannot resurface.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Export coordinates audio, CUE ownership, obsolete-sidecar cleanup, and progress"
+)]
 fn export_with_cue(
     path: &Path,
     format: Info,
@@ -1452,6 +1887,9 @@ fn show_report(
 fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDocument) {
     let Opened {
         timeline,
+        combined,
+        sources,
+        protected_sources,
         cue,
         cue_entries,
         cue_error,
@@ -1479,11 +1917,11 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     } else if cue.is_some() {
         format!("Opened {name} with {} CUE title(s).", titles.len())
     } else {
-        format!("Opened {name}.").into()
+        format!("Opened {name}.")
     };
-    let source = source_identity(&path);
     let playback_defaults = session.settings.borrow().playback.clone();
     let editor = Rc::new(RefCell::new(Editor {
+        protected_sources,
         window,
         status,
         activity,
@@ -1496,16 +1934,16 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
         edit: Edit {
             frames,
             titles,
-            sources: vec![(0, source)],
+            sources,
             cursor: 0,
             start: None,
             end: None,
-            revision: 0,
+            revision: u64::from(combined),
         },
         title_anchor: None,
         undo: Vec::new(),
         redo: Vec::new(),
-        next_revision: 1,
+        next_revision: if combined { 2 } else { 1 },
         saved_revision: 0,
         playback: None,
         output: None,
@@ -1545,12 +1983,12 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
         // checks as Ctrl+W, and other windows refuse to save over its source.
         let weak = Rc::downgrade(&editor);
         let state = editor.borrow();
-        let source = state.path.clone();
+        let sources = state.protected_sources.clone();
         let mut editors = state.session.editors.borrow_mut();
         editors.retain(|open| open.window.is_alive());
         editors.push(OpenEditor {
             window,
-            source,
+            sources,
             close: Rc::new(move || {
                 let Some(editor) = weak.upgrade() else {
                     return true;
@@ -2493,7 +2931,7 @@ impl Editor {
     fn set_scrub_loop(&mut self, on: bool) -> Result<()> {
         if self.scrub_loop != on {
             self.scrub_loop = on;
-            self.store_settings(|saved, editor| saved.scrub_loop = editor.scrub_loop.clone());
+            self.store_settings(|saved, editor| saved.scrub_loop = editor.scrub_loop);
             self.activity = if on {
                 "Loop segment scrub on. Each scrub move repeats one scrub step from the playhead until you stop it.".into()
             } else {
@@ -2692,7 +3130,7 @@ impl Editor {
             playback.set_speed(self.speed);
         }
         self.update_speed_checks();
-        self.store_settings(|saved, editor| saved.speed = editor.speed.clone());
+        self.store_settings(|saved, editor| saved.speed = editor.speed);
         if (self.speed - 1.0).abs() < 0.001 {
             self.activity = "Playback speed 1.00x (normal pitch).".into();
         } else {
@@ -2844,43 +3282,10 @@ impl Editor {
     }
 
     fn check_destination(&self, path: &Path) -> Result<()> {
-        if same_path(path, &self.path) {
-            return Err(
-                "Choose a different file name. DirectCut does not overwrite the opened source."
-                    .into(),
-            );
-        }
-        // A destination CUE sheet that is the source's own sheet would replace
-        // the source's markers, whether or not they were loaded into this
-        // window.
-        let source_cue = self.path.with_extension("cue");
-        if same_path(&path.with_extension("cue"), &source_cue)
-            && (self.cue.is_some() || source_cue.exists())
-        {
-            return Err(
-                "Choose a different file name. DirectCut does not overwrite the source CUE sheet."
-                    .into(),
-            );
-        }
-        // The same protection covers the files other editor windows opened.
+        check_source_destination(path, &self.protected_sources)?;
         for open in self.session.editors.borrow().iter() {
-            if open.window == self.window || !open.window.is_alive() {
-                continue;
-            }
-            if same_path(path, &open.source) {
-                return Err(format!(
-                    "Choose a different file name. {} is open in another DirectCut window, and DirectCut does not overwrite an opened source.",
-                    name(&open.source)
-                )
-                .into());
-            }
-            let other_cue = open.source.with_extension("cue");
-            if same_path(&path.with_extension("cue"), &other_cue) && other_cue.exists() {
-                return Err(format!(
-                    "Choose a different file name. Saving here would replace {}, the CUE sheet of a file open in another DirectCut window.",
-                    name(&other_cue)
-                )
-                .into());
+            if open.window != self.window && open.window.is_alive() {
+                check_source_destination(path, &open.sources)?;
             }
         }
         Ok(())
@@ -3204,16 +3609,16 @@ impl Editor {
         if self.edit.titles.is_empty() {
             return Err("This file has no CUE titles to split at.".into());
         }
-        if let Some(first) = self.edit.titles.first().filter(|cue| cue.frame > 0) {
-            if !crate::dialogs::confirm_split(
+        if let Some(first) = self.edit.titles.first().filter(|cue| cue.frame > 0)
+            && !crate::dialogs::confirm_split(
                 self.window,
                 &format!(
                     "The first cue point is at {}. Audio before it won't be included in the split files. Continue?",
                     time_text(self.format, first.frame)
                 ),
-            ) {
-                return Ok(());
-            }
+            )
+        {
+            return Ok(());
         }
         let Some(folder) = self.modal(|| {
             FileDialog::new()
@@ -4277,7 +4682,7 @@ impl Editor {
                 } else {
                     format!("Scrub step {}.", scrub_text(self.scrub_step, self.format))
                 };
-                self.store_settings(|saved, editor| saved.scrub_step = editor.scrub_step.clone());
+                self.store_settings(|saved, editor| saved.scrub_step = editor.scrub_step);
                 let message = self.activity.clone();
                 self.speak(&message);
             }
@@ -4387,6 +4792,311 @@ mod tests {
 
     fn source(frame: usize, name: &str) -> (usize, String) {
         (frame, name.to_string())
+    }
+
+    #[test]
+    fn audit_real_sources_protected_but_suggestion_and_unrelated_outputs_allowed() {
+        let root = tempfile::tempdir().unwrap();
+        let inputs: Vec<_> = ["Album - One.mp3", "Album - Two.mp3"]
+            .iter()
+            .map(|n| root.path().join(n))
+            .collect();
+        for path in &inputs {
+            std::fs::write(path, b"input").unwrap();
+        }
+        let sources: Vec<_> = inputs
+            .iter()
+            .map(|p| super::ProtectedSource::capture(p))
+            .collect();
+        let suggestion = super::combined_path(&inputs);
+        assert_eq!(suggestion.file_name().unwrap(), "Album.mp3");
+        assert!(super::check_source_destination(&suggestion, &sources).is_ok());
+        for path in &inputs {
+            assert!(super::check_source_destination(path, &sources).is_err());
+            assert!(
+                super::check_source_destination(&path.with_extension("aac"), &sources).is_err()
+            );
+        }
+        let output = root.path().join("export.mp3");
+        std::fs::write(&output, b"existing export").unwrap();
+        let moved = root.path().join("moved.mp3");
+        std::fs::rename(&inputs[0], &moved).unwrap();
+        assert!(super::check_source_destination(&output, &sources).is_ok());
+        #[cfg(windows)]
+        {
+            assert!(super::check_source_destination(&moved, &sources).is_err());
+            let alias = root.path().join("alias.mp3");
+            std::fs::hard_link(&inputs[1], &alias).unwrap();
+            assert!(super::check_source_destination(&alias, &sources).is_err());
+        }
+        assert_eq!(std::fs::read(&moved).unwrap(), b"input");
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing export");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn audit_cue_aliases_and_other_document_sources_are_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("original.mp3");
+        let cue = input.with_extension("cue");
+        std::fs::write(&input, b"input").unwrap();
+        std::fs::write(&cue, b"original markers").unwrap();
+        let sources = vec![super::ProtectedSource::capture(&input)];
+        let alias = root.path().join("other.cue");
+        std::fs::hard_link(&cue, &alias).unwrap();
+        assert!(super::check_source_destination(&alias.with_extension("mp3"), &sources).is_err());
+        // The session registry stores these same immutable source guards for
+        // every editor, rather than storing its synthetic display path.
+        let registry_copy = sources.clone();
+        assert!(super::check_source_destination(&input, &registry_copy).is_err());
+        assert_eq!(std::fs::read(&cue).unwrap(), b"original markers");
+    }
+
+    #[test]
+    fn audit_nested_disc_order_keeps_each_disc_together() {
+        let root = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for disc in ["Disc 2", "Disc 10"] {
+            let folder = root.path().join(disc);
+            std::fs::create_dir(&folder).unwrap();
+            for track in ["01.mp3", "02.mp3"] {
+                let path = folder.join(track);
+                std::fs::write(&path, b"test").unwrap();
+                expected.push(path);
+            }
+        }
+        assert_eq!(
+            super::collect_audio_paths(vec![root.path().into()]).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn combined_names_use_shared_words_or_folder_without_creating_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory
+            .path()
+            .join("Very Special Christmas Special (Clean)");
+        std::fs::create_dir(&folder).unwrap();
+        let suggest = |names: &[&str]| {
+            super::combined_path(
+                &names
+                    .iter()
+                    .map(|name| folder.join(name))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            suggest(&["01 - Jeff.mp3", "02 - Filling Up.mp3"]),
+            folder.join("Very Special Christmas Special (Clean).mp3")
+        );
+        assert_eq!(
+            suggest(&[
+                "01 - Christmas Show - Intro.mp3",
+                "02 - Christmas Show - Finale.mp3"
+            ]),
+            folder.join("Christmas Show.mp3")
+        );
+        assert_eq!(
+            suggest(&["Winter.mp3", "Winds.mp3"]),
+            folder.join("Very Special Christmas Special (Clean).mp3")
+        );
+        assert_eq!(
+            suggest(&["Track 01.mp3", "Track 02.mp3"]),
+            folder.join("Very Special Christmas Special (Clean).mp3")
+        );
+        assert_eq!(
+            suggest(&["Fête - Intro.aac", "Fête - Finale.aac"]),
+            folder.join("Fête.aac")
+        );
+        let nested = vec![
+            folder.join("Disc 1/First.mp3"),
+            folder.join("Disc 2/Second.mp3"),
+        ];
+        assert_eq!(
+            super::combined_path(&nested),
+            folder.join("Disc 1/Very Special Christmas Special (Clean).mp3")
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn batch_import_orders_numbered_tracks_naturally() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = directory.path().join("track 10.mp3");
+        let b = directory.path().join("track 2.mp3");
+        let c = directory.path().join("track 01.mp3");
+        for p in [&a, &b, &c] {
+            std::fs::write(p, b"audio").unwrap();
+        }
+        let ordered = super::collect_audio_paths(vec![directory.path().to_path_buf()]).unwrap();
+        assert_eq!(ordered, vec![c, b, a]);
+    }
+
+    #[test]
+    fn batch_import_ignores_non_audio_and_duplicate_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("song.MP3");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(directory.path().join("notes.txt"), b"notes").unwrap();
+        let ordered =
+            super::collect_audio_paths(vec![directory.path().to_path_buf(), audio.clone()])
+                .unwrap();
+        assert_eq!(ordered, vec![audio]);
+    }
+
+    #[test]
+    fn batch_import_missing_nested_aliases_and_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let audio = nested.join("épisode 2.mp3");
+        std::fs::write(&audio, b"audio").unwrap();
+        assert_eq!(
+            super::collect_audio_paths(vec![
+                directory.path().into(),
+                nested.join(".").join("épisode 2.mp3")
+            ])
+            .unwrap(),
+            vec![audio]
+        );
+        assert!(super::collect_audio_paths(vec![nested.join("missing.mp3")]).is_err());
+        assert!(
+            super::collect_audio_paths_cancel(
+                vec![nested],
+                &std::sync::atomic::AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert!(super::build_combined(&[], &std::sync::atomic::AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn batch_import_deduplicates_hard_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("01.mp3");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::hard_link(&audio, directory.path().join("02.mp3")).unwrap();
+        assert_eq!(
+            super::collect_audio_paths(vec![directory.path().into()]).unwrap(),
+            vec![audio]
+        );
+    }
+
+    #[test]
+    fn batch_import_rejects_corrupt_and_incompatible_audio_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("01.mp2");
+        let second = directory.path().join("02.mp2");
+        let mut frame = vec![0; 522]; // MPEG-1 Layer II, 160 kbps, 44.1 kHz stereo.
+        frame[..4].copy_from_slice(&[0xff, 0xfd, 0x90, 0]);
+        let bytes = frame.repeat(3);
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&second, &bytes).unwrap();
+        let paths = vec![first.clone(), second.clone()];
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let joined = super::build_combined(&paths, &cancelled).unwrap();
+        assert_eq!(joined.timeline.frames.len(), 6);
+        assert_eq!(joined.sources[1].0, 3);
+        std::fs::write(&second, b"broken audio").unwrap();
+        assert!(super::build_combined(&paths, &cancelled).is_err());
+        frame[3] = 0xc0; // Mono must not splice into stereo.
+        std::fs::write(&second, frame.repeat(3)).unwrap();
+        assert!(super::build_combined(&paths, &cancelled).is_err());
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        let aac = Info::Aac {
+            profile: 1,
+            rate: 44_100,
+            channels: 2,
+            decodable: true,
+        };
+        assert!(super::check_splice_format(Info::test(44_100, 2), aac).is_err());
+        assert!(
+            super::check_splice_format(
+                aac,
+                Info::Aac {
+                    profile: 2,
+                    rate: 44_100,
+                    channels: 2,
+                    decodable: true
+                }
+            )
+            .is_err()
+        );
+    }
+
+    /// Opt-in real media audit; writes only beneath target/batch-import-audit.
+    #[test]
+    #[ignore = "requires DIRECTCUT_BATCH_FIXTURE pointing to a media folder"]
+    fn batch_import_real_media_roundtrip() {
+        use sha2::{Digest, Sha256};
+        let directory = std::env::var_os("DIRECTCUT_BATCH_FIXTURE").expect("fixture folder");
+        let paths = super::collect_audio_paths(vec![directory.into()]).unwrap();
+        assert!(paths.len() > 1);
+        let hashes: Vec<_> = paths
+            .iter()
+            .map(|p| Sha256::digest(std::fs::read(p).unwrap()))
+            .collect();
+        let opened =
+            super::build_combined(&paths, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(opened.combined);
+        let info = opened.timeline.info;
+        let total = opened.timeline.frames.len();
+        let titles = cue_titles(opened.cue_entries, info, total);
+        assert_eq!(titles.len(), paths.len());
+        for (title, (offset, _)) in titles.iter().zip(&opened.sources) {
+            assert_eq!(title.frame, *offset);
+        }
+        let entries = cue_entries(&titles, &opened.sources, info, total);
+        let folder = Path::new("target/batch-import-audit");
+        std::fs::create_dir_all(folder).unwrap();
+        let run = tempfile::Builder::new()
+            .prefix("run-")
+            .tempdir_in(folder)
+            .unwrap();
+        let output = run.path().join(format!("Combined.{}", info.extension()));
+        let cue = output.with_extension("cue");
+        let outcome = export_with_cue(
+            &output,
+            info,
+            opened.timeline.frames,
+            Some((cue.clone(), entries)),
+            None,
+            None,
+            None,
+            &crate::audio::SaveProgress::default(),
+        )
+        .unwrap();
+        assert!(outcome.cue_error.is_none(), "{:?}", outcome.cue_error);
+        let reopened = codec::open(&std::fs::read(&output).unwrap()).unwrap();
+        assert!(!reopened.has_gaps());
+        assert_eq!(reopened.frames.len(), total);
+        let cue_text = std::fs::read_to_string(&cue).unwrap();
+        assert!(cue_text.contains(&format!(
+            "FILE \"{}\"",
+            output.file_name().unwrap().to_string_lossy()
+        )));
+        assert!(!cue_text.contains(super::FILE_TOKEN));
+        let sheet = crate::stream::read_cue(&cue).unwrap();
+        let reopened_titles = cue_titles(sheet, info, total);
+        assert_eq!(reopened_titles.len(), titles.len());
+        for (actual, expected) in reopened_titles.iter().zip(&titles) {
+            assert_eq!(actual.frame, expected.frame);
+            assert_eq!(
+                actual.title,
+                expanded_title(&expected.title, &opened.sources, expected.frame)
+            );
+        }
+        for (path, hash) in paths.iter().zip(hashes) {
+            assert_eq!(Sha256::digest(std::fs::read(path).unwrap()), hash);
+        }
+        println!(
+            "Combined {} files into {} frames; CUE markers round-trip and source hashes are unchanged. Output: {}",
+            paths.len(),
+            total,
+            output.display()
+        );
     }
 
     #[test]

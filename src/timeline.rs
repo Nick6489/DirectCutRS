@@ -40,9 +40,11 @@ pub struct Timeline {
     state: Arc<Mutex<State>>,
 }
 
-static STRIPS: OnceLock<Mutex<HashMap<isize, (Arc<Mutex<State>>, WindowProc)>>> = OnceLock::new();
+type StripRegistry = Mutex<HashMap<isize, (Arc<Mutex<State>>, WindowProc)>>;
 
-fn strips() -> &'static Mutex<HashMap<isize, (Arc<Mutex<State>>, WindowProc)>> {
+static STRIPS: OnceLock<StripRegistry> = OnceLock::new();
+
+fn strips() -> &'static StripRegistry {
     STRIPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
