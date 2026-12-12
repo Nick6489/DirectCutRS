@@ -438,8 +438,10 @@ mod tests {
 
     #[test]
     fn mp3_splices_losslessly_and_refuses_sample_transforms() {
-        assert!(MP3.frame_splice);
-        assert!(!MP3.sample_transform);
+        const {
+            assert!(MP3.frame_splice);
+            assert!(!MP3.sample_transform);
+        }
         let summary = MP3.summary();
         assert!(summary.contains("whole frames"), "{summary}");
         assert!(summary.contains("refused"), "{summary}");

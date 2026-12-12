@@ -240,8 +240,8 @@ fn print_analysis_usage() {
 /// it.
 struct OpenEditor {
     window: Window,
-    /// The file the window opened, which no other window may save over.
-    source: PathBuf,
+    /// Every real source of this document; suggested output names are excluded.
+    sources: Vec<editor::ProtectedSource>,
     /// Ask the window to close, with its own prompt for unsaved edits; true
     /// when it closed.
     close: Rc<dyn Fn() -> bool>,

@@ -99,12 +99,12 @@ fn persist_cue(
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(contents)?;
     temp.as_file().sync_all()?;
-    if let Some(expected) = expected {
-        if fs::read(path)? != expected {
-            return Err(io::Error::other(
-                "The existing CUE changed and was left in place.",
-            ));
-        }
+    if let Some(expected) = expected
+        && fs::read(path)? != expected
+    {
+        return Err(io::Error::other(
+            "The existing CUE changed and was left in place.",
+        ));
     }
     if replace {
         temp.persist(path).map_err(|error| error.error)?;
