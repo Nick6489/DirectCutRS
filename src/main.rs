@@ -112,7 +112,15 @@ fn main() -> ExitCode {
     });
     menu_paste.on_click({
         let session = session.clone();
-        move || editor::paste_files_from_clipboard(start, &session)
+        #[cfg(windows)]
+        let checks = checks.clone();
+        move || {
+            #[cfg(windows)]
+            checks.file_picker_open.set(true);
+            editor::paste_files_from_clipboard(start, &session);
+            #[cfg(windows)]
+            checks.file_picker_open.set(false);
+        }
     });
     // Exit, and closing the opening window, end the application: every
     // editor window is asked to close first, with its own prompt for

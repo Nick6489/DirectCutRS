@@ -723,6 +723,7 @@ struct SplitOutcome {
 /// What the split worker reports: the source it split, the folder it wrote
 /// into, and one outcome per track in track order.
 struct SplitMessage {
+    combined: bool,
     source: PathBuf,
     folder: PathBuf,
     outcomes: Vec<SplitOutcome>,
@@ -731,6 +732,9 @@ struct SplitMessage {
 struct Opened {
     timeline: Timeline,
     combined: bool,
+    /// The lowest and highest average MP3 bitrate of the combined files, when
+    /// they differ enough that Insert would ask before mixing them.
+    mixed_bitrates: Option<(f64, f64)>,
     sources: Vec<(usize, String)>,
     protected_sources: Vec<ProtectedSource>,
     cue: Option<PathBuf>,
@@ -767,6 +771,9 @@ type SaveMessage = (PathBuf, u64, ExportResult);
 type SelectionMessage = (PathBuf, ExportResult);
 
 struct Editor {
+    /// Built from several files: `path` is only a suggested name, and no
+    /// single source file stands behind the timeline.
+    combined: bool,
     protected_sources: Vec<ProtectedSource>,
     window: Window,
     status: Label,
@@ -879,8 +886,10 @@ pub fn choose_files(parent: Window, session: &Session) {
         .title("Open audio files")
         .filter("Audio", &["mp3", "mp2", "aac"])
         .open_many(Some(parent));
-    if !paths.is_empty() {
-        open_paths(parent, paths, session);
+    match paths.as_slice() {
+        [] => {}
+        [path] => open_file(parent, path.clone(), session),
+        _ => open_paths(parent, paths, session),
     }
 }
 
@@ -932,8 +941,11 @@ fn natural_path_cmp(left: &Path, right: &Path) -> std::cmp::Ordering {
     }
 }
 
+/// The volume and file index that identify a file whatever its path. `None`
+/// when the file system does not supply a usable index: some network and
+/// virtual drives refuse the query or report zero for every file.
 #[cfg(windows)]
-fn import_file_id(path: &Path) -> std::io::Result<(u32, u64)> {
+fn import_file_id(path: &Path) -> std::io::Result<Option<(u32, u64)>> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
@@ -941,12 +953,13 @@ fn import_file_id(path: &Path) -> std::io::Result<(u32, u64)> {
     };
     let file = fs::File::open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &mut info) }
-        .map_err(std::io::Error::other)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
+    if unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &mut info) }
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((index != 0).then_some((info.dwVolumeSerialNumber, index)))
 }
 
 /// Preserve file identities at import so moving an input cannot defeat the
@@ -963,7 +976,7 @@ impl ProtectedPath {
         Self {
             path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
             #[cfg(windows)]
-            identity: import_file_id(path).ok(),
+            identity: import_file_id(path).ok().flatten(),
         }
     }
 
@@ -974,7 +987,7 @@ impl ProtectedPath {
         #[cfg(windows)]
         if let Some(identity) = self.identity {
             match import_file_id(path) {
-                Ok(candidate) => return Ok(candidate == identity),
+                Ok(candidate) => return Ok(candidate == Some(identity)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -1028,76 +1041,137 @@ fn natural_import_cmp(left: &Path, right: &Path) -> std::cmp::Ordering {
     }
 }
 
-/// Expand folders copied from Explorer without following directory symlinks.
-/// Failed folder reads are reported rather than silently importing a subset.
+/// The audio files found for an import, in import order, and the folders that
+/// could not be read, each described for the user.
+#[derive(Debug)]
+struct FoundAudio {
+    paths: Vec<PathBuf>,
+    problems: Vec<String>,
+}
+
 #[cfg(test)]
 fn collect_audio_paths(inputs: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
     collect_audio_paths_cancel(inputs, &std::sync::atomic::AtomicBool::new(false))
+        .map(|found| found.paths)
 }
 
+/// Expand folders copied from Explorer without following links inside them.
+/// A folder that cannot be read is reported in `problems` and the rest of the
+/// import goes on. An audio file that cannot be read stays in the list, so
+/// opening or combining it names the file. Only cancelling is an error.
 fn collect_audio_paths_cancel(
     inputs: Vec<PathBuf>,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<Vec<PathBuf>> {
+) -> std::io::Result<FoundAudio> {
+    fn check(cancelled: &std::sync::atomic::AtomicBool) -> std::io::Result<()> {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("Import cancelled"));
+        }
+        Ok(())
+    }
     fn visit(
         path: &Path,
-        output: &mut Vec<PathBuf>,
+        found: &mut FoundAudio,
         seen: &mut std::collections::HashSet<PathBuf>,
         depth: usize,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> std::io::Result<()> {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(std::io::Error::other("Import cancelled"));
-        }
-        if depth > 32 {
-            return Err(std::io::Error::other("Folder nesting exceeds 32 levels"));
-        }
-        let metadata = fs::symlink_metadata(path)?;
-        // All reparse points, including junctions, are excluded before traversal.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
+        check(cancelled)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if is_supported_file(path) {
+                    found.paths.push(path.to_path_buf());
+                } else {
+                    found.problems.push(format!("{}: {error}", path.display()));
+                }
                 return Ok(());
             }
-        }
-        if metadata.file_type().is_symlink() {
+        };
+        // Symbolic links and junctions both count here. Other reparse points,
+        // such as deduplicated or cloud files, are ordinary files to a reader.
+        // A file link the user chose directly is opened like any other file.
+        let link = metadata.file_type().is_symlink();
+        if link && (depth > 0 || path.is_dir()) {
             return Ok(());
         }
-        let canonical = fs::canonicalize(path)?;
+        // Some virtual drives cannot resolve a path they can still read.
+        let canonical = fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf());
         if !seen.insert(canonical) {
             return Ok(());
         }
-        if metadata.is_file() && is_supported_file(path) {
-            output.push(path.to_path_buf());
-        } else if metadata.is_dir() {
-            for entry in fs::read_dir(path)? {
-                visit(&entry?.path(), output, seen, depth + 1, cancelled)?;
+        if !metadata.is_dir() {
+            if is_supported_file(path) {
+                found.paths.push(path.to_path_buf());
+            }
+            return Ok(());
+        }
+        if depth > 32 {
+            found.problems.push(format!(
+                "{}: folder nesting exceeds 32 levels",
+                path.display()
+            ));
+            return Ok(());
+        }
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                found.problems.push(format!("{}: {error}", path.display()));
+                return Ok(());
+            }
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry) => visit(&entry.path(), found, seen, depth + 1, cancelled)?,
+                Err(error) => {
+                    found.problems.push(format!("{}: {error}", path.display()));
+                    break;
+                }
             }
         }
         Ok(())
     }
-    let mut output = Vec::new();
+    let mut found = FoundAudio {
+        paths: Vec::new(),
+        problems: Vec::new(),
+    };
     let mut seen = std::collections::HashSet::new();
     for path in inputs {
-        visit(&path, &mut output, &mut seen, 0, cancelled)?;
+        visit(&path, &mut found, &mut seen, 0, cancelled)?;
     }
-    output.sort_by(|a, b| natural_import_cmp(a, b));
+    found.paths.sort_by(|a, b| natural_import_cmp(a, b));
     #[cfg(windows)]
     {
         let mut identities = std::collections::HashSet::new();
-        let mut unique = Vec::new();
-        for path in output {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(std::io::Error::other("Import cancelled"));
-            }
-            if identities.insert(import_file_id(&path)?) {
-                unique.push(path);
+        let mut unique = Vec::with_capacity(found.paths.len());
+        for path in found.paths {
+            check(cancelled)?;
+            match import_file_id(&path) {
+                Ok(Some(identity)) if !identities.insert(identity) => {}
+                _ => unique.push(path),
             }
         }
-        output = unique;
+        found.paths = unique;
     }
-    Ok(output)
+    Ok(found)
+}
+
+/// The first few scan problems as lines for a message, and how many more
+/// there were.
+fn problems_text(problems: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = problems
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if problems.len() > SHOWN {
+        text.push_str(&format!("\nand {} more", problems.len() - SHOWN));
+    }
+    text
 }
 
 /// Keep the event loop responsive; cancellation discards all worker output.
@@ -1147,16 +1221,36 @@ fn import_task<T: Send + 'static>(
     result.borrow_mut().take()
 }
 
+/// Opening more separate windows than this is confirmed first: a pasted
+/// folder can hold hundreds of files.
+const MANY_WINDOWS: usize = 20;
+
 /// One entry point for Open-many, Explorer clipboard, and future drop handlers.
 fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
+    // With no folder involved there is nothing to search when at most one
+    // supported file was chosen, so no progress window comes up for it.
+    if !inputs.iter().any(|path| path.is_dir()) {
+        let mut files = inputs.iter().filter(|path| is_supported_file(path));
+        match (files.next(), files.next()) {
+            (None, _) => {
+                show_error(parent, "No MP3, MP2, or AAC files were found.");
+                return;
+            }
+            (Some(path), None) => {
+                open_file(parent, path.clone(), session);
+                return;
+            }
+            _ => {}
+        }
+    }
     let _opening = session.opening_document();
     let Some(result) = import_task(parent, "Inspecting audio folders", move |cancelled| {
         Ok(collect_audio_paths_cancel(inputs, &cancelled)?)
     }) else {
         return;
     };
-    let paths = match result {
-        Ok(paths) => paths,
+    let FoundAudio { paths, problems } = match result {
+        Ok(found) => found,
         Err(error) => {
             show_error(
                 parent,
@@ -1166,13 +1260,37 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
         }
     };
     if paths.is_empty() {
-        show_error(parent, "No MP3, MP2, or AAC files were found.");
+        let mut message = "No MP3, MP2, or AAC files were found.".to_string();
+        if !problems.is_empty() {
+            message.push_str(&format!(
+                "\n\nThese could not be read:\n{}",
+                problems_text(&problems)
+            ));
+        }
+        show_error(parent, &message);
         return;
     }
     if paths.len() == 1 {
+        if !problems.is_empty() {
+            show_error(
+                parent,
+                &format!(
+                    "One audio file was found and will be opened. These could not be read:\n{}",
+                    problems_text(&problems)
+                ),
+            );
+        }
         open_file(parent, paths[0].clone(), session);
         return;
     }
+    let unread = if problems.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "These could not be read, and any audio in them is not included:\n{}\n\n",
+            problems_text(&problems)
+        )
+    };
     let previous_focus = focus::capture(parent);
     let answer = message_box(
         Some(parent),
@@ -1180,7 +1298,7 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
         Buttons::YesNoCancel,
         "Open multiple audio files",
         &format!(
-            "Found {} supported audio files. Combine them into one editing window with a CUE track for each file?\n\nYes: Combine in natural filename order.\nNo: Open individual windows.\nCancel: Do nothing.\n\nExisting CUE sheets are not imported when combining. Their ordering and titles will be replaced by filename order and one track per file. Directory links and junctions are skipped.\n\nNo original files will be modified.",
+            "{unread}Found {} supported audio files. Combine them into one editing window with a CUE track for each file?\n\nYes: Combine in natural filename order.\nNo: Open individual windows.\nCancel: Do nothing.\n\nExisting CUE sheets are not imported when combining. Their ordering and titles will be replaced by filename order and one track per file. Directory links and junctions are skipped.\n\nNo original files will be modified.",
             paths.len()
         ),
     );
@@ -1188,6 +1306,23 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
     match answer {
         Answer::Yes => open_combined(parent, paths, session),
         Answer::No => {
+            if paths.len() > MANY_WINDOWS {
+                let previous_focus = focus::capture(parent);
+                let answer = message_box(
+                    Some(parent),
+                    MessageKind::Warning,
+                    Buttons::YesNo,
+                    "Open many windows?",
+                    &format!(
+                        "This opens {} separate editor windows. Open them all?",
+                        paths.len()
+                    ),
+                );
+                focus::restore(previous_focus, &parent);
+                if answer != Answer::Yes {
+                    return;
+                }
+            }
             for path in paths {
                 open_file(parent, path, session);
             }
@@ -1201,6 +1336,7 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
 fn build_combined(paths: &[PathBuf], cancelled: &std::sync::atomic::AtomicBool) -> Result<Opened> {
     let mut protected_sources = Vec::with_capacity(paths.len());
     let mut combined: Option<Timeline> = None;
+    let mut bitrates: Option<(f64, f64)> = None;
     let mut sources = Vec::with_capacity(paths.len());
     let mut cue_entries = Vec::with_capacity(paths.len());
     for path in paths {
@@ -1211,6 +1347,12 @@ fn build_combined(paths: &[PathBuf], cancelled: &std::sync::atomic::AtomicBool) 
         let mut incoming = codec::open(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if incoming.frames.is_empty() || incoming.has_gaps() {
             return Err(format!("{} has no usable audio or contains damaged/discontinuous audio. Repair it individually before combining.", path.display()).into());
+        }
+        if incoming.info.kind() == codec::Kind::Mp3
+            && let Some(kbps) = codec::average_kbps(incoming.info, &incoming.frames)
+        {
+            bitrates =
+                Some(bitrates.map_or((kbps, kbps), |(low, high)| (low.min(kbps), high.max(kbps))));
         }
         let offset = combined
             .as_ref()
@@ -1230,6 +1372,7 @@ fn build_combined(paths: &[PathBuf], cancelled: &std::sync::atomic::AtomicBool) 
     Ok(Opened {
         timeline: combined.ok_or("No audio files to combine")?,
         combined: true,
+        mixed_bitrates: bitrates.filter(|&(low, high)| bitrates_differ(Some(low), Some(high))),
         protected_sources,
         sources,
         cue: None,
@@ -1314,7 +1457,27 @@ fn open_combined(parent: Window, paths: Vec<PathBuf>, session: &Session) {
     match import_task(parent, "Combining audio files", move |cancelled| {
         build_combined(&paths, &cancelled)
     }) {
-        Some(Ok(opened)) => create(path, opened, session.clone(), document),
+        Some(Ok(opened)) => {
+            if let Some((low, high)) = opened.mixed_bitrates {
+                let previous_focus = focus::capture(parent);
+                let answer = message_box(
+                    Some(parent),
+                    MessageKind::Warning,
+                    Buttons::YesNo,
+                    "Combine different bitrates?",
+                    &format!(
+                        "The average bitrates of these files range from about {} to about {}.\r\n\r\nThe export may use variable bitrate (VBR) without re-encoding. Check whether your destination requires constant bitrate (CBR). Combine them anyway?",
+                        kbps_text(Some(low)),
+                        kbps_text(Some(high)),
+                    ),
+                );
+                focus::restore(previous_focus, &parent);
+                if answer != Answer::Yes {
+                    return;
+                }
+            }
+            create(path, opened, session.clone(), document);
+        }
         Some(Err(error)) => show_error(parent, &format!("Could not combine files: {error}")),
         None => {}
     }
@@ -1418,6 +1581,7 @@ pub fn open_file(parent: Window, path: PathBuf, session: &Session) {
                     Opened {
                         timeline,
                         combined: false,
+                        mixed_bitrates: None,
                         sources: vec![(0, source_identity(&input))],
                         protected_sources: vec![ProtectedSource::capture(&input)],
                         cue,
@@ -1589,7 +1753,11 @@ fn split_report_text(message: &SplitMessage, format: Info) -> String {
         .count();
     let mut text = format!(
         "Split report\r\nSource: {}\r\nFolder: {}\r\n{} of {} file(s) written.\r\n",
-        message.source.display(),
+        if message.combined {
+            format!("{} (combined from several files)", name(&message.source))
+        } else {
+            message.source.display().to_string()
+        },
         message.folder.display(),
         written,
         message.outcomes.len(),
@@ -1888,6 +2056,7 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     let Opened {
         timeline,
         combined,
+        mixed_bitrates: _,
         sources,
         protected_sources,
         cue,
@@ -1912,7 +2081,14 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     let frames = timeline.frames;
     let titles = cue_titles(cue_entries, format, frames.len());
     let name = format.name();
-    let activity = if let Some(error) = cue_error {
+    let activity = if combined {
+        format!(
+            "Combined {} files into one unsaved {name} timeline, {} long, with {} cue point(s).",
+            protected_sources.len(),
+            time_text(format, frames.len()),
+            titles.len()
+        )
+    } else if let Some(error) = cue_error {
         format!("Opened {name}, but its CUE sheet could not be read. {error}")
     } else if cue.is_some() {
         format!("Opened {name} with {} CUE title(s).", titles.len())
@@ -1921,6 +2097,7 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     };
     let playback_defaults = session.settings.borrow().playback.clone();
     let editor = Rc::new(RefCell::new(Editor {
+        combined,
         protected_sources,
         window,
         status,
@@ -2289,6 +2466,10 @@ fn create(path: PathBuf, opened: Opened, session: Session, open_document: OpenDo
     window.show();
     // A native child gives screen readers a focus target with no text caret.
     read_status.focus();
+    if combined {
+        let editor = editor.borrow();
+        editor.speak(&editor.activity);
+    }
 }
 
 /// Whether the window may close now. Unsaved edits are offered a save first:
@@ -3648,6 +3829,7 @@ impl Editor {
         let count = files.len();
         let format = self.format;
         let source = self.path.clone();
+        let combined = self.combined;
         // Timeline frames are shared behind Arcs, so the worker clones the
         // handle list for free.
         let frames = self.edit.frames.clone();
@@ -3671,6 +3853,7 @@ impl Editor {
                     });
                 }
                 let _ = sender.send(SplitMessage {
+                    combined,
                     source,
                     folder,
                     outcomes,
@@ -3706,6 +3889,9 @@ impl Editor {
         }
         if self.format.kind() != codec::Kind::Mp3 {
             return Err("Analysis reports are MP3-specific in this build.".into());
+        }
+        if self.combined {
+            return Err("This window combines several files, so there is no single source MP3 to analyze. Open the file you want in its own window and analyze it there.".into());
         }
         let path = self.path.clone();
         let (sender, receiver) = mpsc::channel();
@@ -4960,7 +5146,16 @@ mod tests {
             .unwrap(),
             vec![audio]
         );
-        assert!(super::collect_audio_paths(vec![nested.join("missing.mp3")]).is_err());
+        // A missing or unreadable file stays listed, so opening it names it.
+        let missing = nested.join("missing.mp3");
+        assert_eq!(
+            super::collect_audio_paths(vec![missing.clone()]).unwrap(),
+            vec![missing.clone()]
+        );
+        let error = super::build_combined(&[missing], &std::sync::atomic::AtomicBool::new(false))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("missing.mp3"), "{error}");
         assert!(
             super::collect_audio_paths_cancel(
                 vec![nested],
@@ -4969,6 +5164,76 @@ mod tests {
             .is_err()
         );
         assert!(super::build_combined(&[], &std::sync::atomic::AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn batch_import_survives_a_locked_file_and_a_missing_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let good = directory.path().join("01.mp3");
+        let locked = directory.path().join("02.mp3");
+        std::fs::write(&good, b"audio").unwrap();
+        std::fs::write(&locked, b"other").unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let found = super::collect_audio_paths_cancel(
+            vec![directory.path().into(), directory.path().join("gone")],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(found.paths, vec![good, locked]);
+        assert_eq!(found.problems.len(), 1);
+        assert!(found.problems[0].contains("gone"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn batch_import_skips_junctions_inside_folders() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        let scanned = directory.path().join("scanned");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&scanned).unwrap();
+        std::fs::write(real.join("outside.mp3"), b"outside").unwrap();
+        std::fs::write(scanned.join("inside.mp3"), b"inside").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(scanned.join("junction"))
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert_eq!(
+            super::collect_audio_paths(vec![scanned.clone()]).unwrap(),
+            vec![scanned.join("inside.mp3")]
+        );
+    }
+
+    #[test]
+    fn combining_reports_mixed_mp3_bitrates() {
+        // MPEG-1 Layer III, 44.1 kHz stereo; silent frames with no reservoir.
+        let stream = |header: u8, length: usize| {
+            let mut frame = vec![0; length];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, header, 0]);
+            frame.repeat(12)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let low = directory.path().join("01.mp3");
+        let same = directory.path().join("02.mp3");
+        let high = directory.path().join("03.mp3");
+        std::fs::write(&low, stream(0x90, 417)).unwrap();
+        std::fs::write(&same, stream(0x90, 417)).unwrap();
+        std::fs::write(&high, stream(0xe0, 1044)).unwrap();
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let build = |paths: &[std::path::PathBuf]| super::build_combined(paths, &no).unwrap();
+        assert!(build(&[low.clone(), same.clone()]).mixed_bitrates.is_none());
+        let (least, most) = build(&[low, same, high]).mixed_bitrates.unwrap();
+        assert!((least - 128.0).abs() < 1.0, "{least}");
+        assert!((most - 320.0).abs() < 1.0, "{most}");
     }
 
     #[test]

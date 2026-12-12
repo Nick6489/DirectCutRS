@@ -11,13 +11,13 @@ The editor uses native Windows controls, supports keyboard operation and screen 
 ## Getting started
 
 1. Put `directcut-rs.exe` in a folder you can write to and run it. No installer is needed. Keep the executable's filename unchanged if you want to use automatic updates.
-2. Select **Open Audio**, or press **Ctrl+O** in the opening window or an editor window. You can also open files from the command line. Each file gets its own editor window; use **Alt+Tab** to move between them.
+2. Select **Open Audio**, or press **Ctrl+O** in the opening window or an editor window. You can also open files from the command line. If you choose several files, DirectCut asks whether to combine them into one timeline or open each in its own editor window; use **Alt+Tab** to move between windows.
 3. Press **Space** to play. Use the **Left** and **Right** arrows to listen around an edit point, or **Ctrl+J** to jump to a specific time.
 4. Press **[** at the beginning of the audio you want to select and **]** at the end. Press **Shift+Space** to preview that selection.
 5. Press **Delete** to remove the selection, or use **Ctrl+X**, **Ctrl+C**, and **Ctrl+V** to cut, copy, and paste. Press **Ctrl+Z** if you want to undo an edit.
 6. Press **Ctrl+S** to save. The first save asks where to put the edited copy; subsequent saves use that destination. DirectCut validates the exported stream before replacing the chosen destination. The original recording remains untouched.
 
-In the opening window, **Ctrl+V** also opens supported audio files that you've copied in File Explorer. In an editor window, **F1** opens the keyboard shortcut reference, and **F6** opens the timeline status, including the playhead position, selection markers, current title, bitrate, and last operation.
+In the opening window, **Ctrl+V** also opens supported audio files or whole folders that you've copied in File Explorer. In an editor window, **F1** opens the keyboard shortcut reference, and **F6** opens the timeline status, including the playhead position, selection markers, current title, bitrate, and last operation.
 
 ## Everyday editing
 
@@ -34,6 +34,8 @@ Open the good take in another DirectCut window, select the passage you want, and
 Replacing more than roughly ten seconds of selected audio triggers a confirmation, unless you've chosen **Don't ask again**. After a paste or file insertion, DirectCut announces what was added, where it went, and the new timeline length. Undo is available independently in each editor window.
 
 ### Insert or combine recordings
+
+To join whole files, choose several in **Open Audio**, or copy files or folders in File Explorer and press **Ctrl+V** in the opening window. Answer **Yes** to combine them, in natural filename order, into one unsaved timeline with a cue point named after each file. Answer **No** to open them in separate windows. Nothing is written until you save, and the original files can't be overwritten. All the files must match in audio format, sample rate, and number of channels; if one doesn't match or is damaged, DirectCut names it and combines nothing. Their existing CUE sheets are not imported. **Analyze Source MP3** isn't available in a combined window because there is no single source file. See [Batch audio import](docs/batch-import.md) for details.
 
 Press **Insert** or select **Insert Audio at Playhead...** to add another file at the current position. The files must use the same audio format, sample rate, and number of channels. Incoming audio contributes its sound, not its tags or artwork. **Ctrl+D** duplicates a marked section immediately after itself.
 
@@ -201,7 +203,7 @@ In an editor window, press **F1** or choose **Help > Keyboard Shortcuts** to rea
 | Ctrl+O | Open audio in the opening window or an editor window |
 | Ctrl+W in an editor window | Close that editor window; unsaved edits can be saved, discarded, or kept open |
 | File > Exit in the opening window | Close every editor window, asking about unsaved edits in each, then quit |
-| Ctrl+V in the opening window | Open audio files copied in File Explorer |
+| Ctrl+V in the opening window | Open audio files or folders copied in File Explorer |
 
 ## Accessibility
 
