@@ -1041,12 +1041,75 @@ fn natural_import_cmp(left: &Path, right: &Path) -> std::cmp::Ordering {
     }
 }
 
-/// The audio files found for an import, in import order, and the folders that
-/// could not be read, each described for the user.
+/// The audio files found for an import, in import order, and everything that
+/// was skipped although it may hold audio, each described for the user.
 #[derive(Debug)]
 struct FoundAudio {
     paths: Vec<PathBuf>,
+    /// Where each file was found. It differs from `paths` only for a file
+    /// reached through a shortcut, which is ordered by the shortcut's name
+    /// and place rather than its target's.
+    listed: Vec<PathBuf>,
     problems: Vec<String>,
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+}
+
+/// The target stored in an Explorer shortcut, or `None` when it points at
+/// something without a path, such as a Control Panel page. The target is only
+/// read, never searched for, so a broken shortcut cannot bring up a dialog.
+#[cfg(windows)]
+fn shortcut_target(path: &Path) -> Result<Option<PathBuf>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    struct Com(bool);
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut target = [0u16; 1024];
+    unsafe {
+        // Declared before the interfaces, so it is released after them. A
+        // thread already initialized another way can still use COM.
+        let _com = Com(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?
+            .Load(PCWSTR(wide.as_ptr()), STGM_READ)?;
+        link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+    }
+    let length = target.iter().position(|&unit| unit == 0).unwrap_or(0);
+    Ok((length > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&target[..length]))))
+}
+
+#[cfg(not(windows))]
+fn shortcut_target(_path: &Path) -> Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The name a shortcut's target is ordered by: the shortcut's own, with the
+/// target's extension in place of `.lnk`.
+fn shortcut_listing(shortcut: &Path, target: &Path) -> PathBuf {
+    let listed = shortcut.with_extension("");
+    if is_supported_file(&listed) {
+        return listed;
+    }
+    let mut name = listed.into_os_string();
+    name.push(".");
+    name.push(target.extension().unwrap_or_default());
+    name.into()
 }
 
 #[cfg(test)]
@@ -1055,9 +1118,11 @@ fn collect_audio_paths(inputs: Vec<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
         .map(|found| found.paths)
 }
 
-/// Expand folders copied from Explorer without following links inside them.
-/// A folder that cannot be read is reported in `problems` and the rest of the
-/// import goes on. An audio file that cannot be read stays in the list, so
+/// Expand folders copied from Explorer. Shortcuts and symbolic links to audio
+/// files are followed. Those to folders are followed only when the user chose
+/// them directly: inside a folder they could lead anywhere, so they are
+/// reported in `problems`, as is a folder that cannot be read, and the rest of
+/// the import goes on. An audio file that cannot be read stays in the list, so
 /// opening or combining it names the file. Only cancelling is an error.
 fn collect_audio_paths_cancel(
     inputs: Vec<PathBuf>,
@@ -1069,47 +1134,49 @@ fn collect_audio_paths_cancel(
         }
         Ok(())
     }
-    fn visit(
-        path: &Path,
-        found: &mut FoundAudio,
-        seen: &mut std::collections::HashSet<PathBuf>,
-        depth: usize,
-        cancelled: &std::sync::atomic::AtomicBool,
-    ) -> std::io::Result<()> {
-        check(cancelled)?;
+    struct Scan<'a> {
+        /// Each file's listed path, then its real path.
+        files: Vec<(PathBuf, PathBuf)>,
+        problems: Vec<String>,
+        folders: std::collections::HashSet<PathBuf>,
+        cancelled: &'a std::sync::atomic::AtomicBool,
+    }
+    fn visit(scan: &mut Scan, path: &Path, depth: usize) -> std::io::Result<()> {
+        check(scan.cancelled)?;
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 if is_supported_file(path) {
-                    found.paths.push(path.to_path_buf());
+                    scan.files.push((path.to_path_buf(), path.to_path_buf()));
                 } else {
-                    found.problems.push(format!("{}: {error}", path.display()));
+                    scan.problems.push(format!("{}: {error}", path.display()));
                 }
                 return Ok(());
             }
         };
         // Symbolic links and junctions both count here. Other reparse points,
         // such as deduplicated or cloud files, are ordinary files to a reader.
-        // A file link the user chose directly is opened like any other file.
         let link = metadata.file_type().is_symlink();
-        if link && (depth > 0 || path.is_dir()) {
-            return Ok(());
-        }
-        // Some virtual drives cannot resolve a path they can still read.
-        let canonical = fs::canonicalize(path)
-            .or_else(|_| std::path::absolute(path))
-            .unwrap_or_else(|_| path.to_path_buf());
-        if !seen.insert(canonical) {
-            return Ok(());
-        }
-        if !metadata.is_dir() {
+        if !(metadata.is_dir() || link && path.is_dir()) {
             if is_supported_file(path) {
-                found.paths.push(path.to_path_buf());
+                scan.files.push((path.to_path_buf(), path.to_path_buf()));
+            } else if is_shortcut(path) {
+                return follow(scan, path, depth);
             }
             return Ok(());
         }
+        if link && depth > 0 {
+            scan.problems.push(format!(
+                "{}: a link to another folder, not followed",
+                path.display()
+            ));
+            return Ok(());
+        }
+        if !scan.folders.insert(canonical(path)) {
+            return Ok(());
+        }
         if depth > 32 {
-            found.problems.push(format!(
+            scan.problems.push(format!(
                 "{}: folder nesting exceeds 32 levels",
                 path.display()
             ));
@@ -1118,42 +1185,92 @@ fn collect_audio_paths_cancel(
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(error) => {
-                found.problems.push(format!("{}: {error}", path.display()));
+                scan.problems.push(format!("{}: {error}", path.display()));
                 return Ok(());
             }
         };
         for entry in entries {
             match entry {
-                Ok(entry) => visit(&entry.path(), found, seen, depth + 1, cancelled)?,
+                Ok(entry) => visit(scan, &entry.path(), depth + 1)?,
                 Err(error) => {
-                    found.problems.push(format!("{}: {error}", path.display()));
+                    scan.problems.push(format!("{}: {error}", path.display()));
                     break;
                 }
             }
         }
         Ok(())
     }
-    let mut found = FoundAudio {
-        paths: Vec::new(),
+    fn follow(scan: &mut Scan, shortcut: &Path, depth: usize) -> std::io::Result<()> {
+        let target = match shortcut_target(shortcut) {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                scan.problems.push(format!(
+                    "{}: the shortcut could not be read. {error}",
+                    shortcut.display()
+                ));
+                return Ok(());
+            }
+        };
+        if target.is_dir() {
+            if depth == 0 {
+                return visit(scan, &target, depth);
+            }
+            scan.problems.push(format!(
+                "{}: a shortcut to the folder {}, not followed",
+                shortcut.display(),
+                target.display()
+            ));
+        } else if is_supported_file(&target) && target.exists() {
+            scan.files
+                .push((shortcut_listing(shortcut, &target), target));
+        } else if !target.exists() && (is_supported_file(&target) || target.extension().is_none()) {
+            scan.problems.push(format!(
+                "{}: the shortcut's target {} was not found",
+                shortcut.display(),
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+    /// Some virtual drives cannot resolve a path they can still read.
+    fn canonical(path: &Path) -> PathBuf {
+        fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+    let mut scan = Scan {
+        files: Vec::new(),
         problems: Vec::new(),
+        folders: std::collections::HashSet::new(),
+        cancelled,
+    };
+    for path in inputs {
+        visit(&mut scan, &path, 0)?;
+    }
+    scan.files
+        .sort_by(|(a, _), (b, _)| natural_import_cmp(a, b));
+    let mut found = FoundAudio {
+        paths: Vec::with_capacity(scan.files.len()),
+        listed: Vec::with_capacity(scan.files.len()),
+        problems: scan.problems,
     };
     let mut seen = std::collections::HashSet::new();
-    for path in inputs {
-        visit(&path, &mut found, &mut seen, 0, cancelled)?;
-    }
-    found.paths.sort_by(|a, b| natural_import_cmp(a, b));
     #[cfg(windows)]
-    {
-        let mut identities = std::collections::HashSet::new();
-        let mut unique = Vec::with_capacity(found.paths.len());
-        for path in found.paths {
-            check(cancelled)?;
-            match import_file_id(&path) {
-                Ok(Some(identity)) if !identities.insert(identity) => {}
-                _ => unique.push(path),
-            }
+    let mut identities = std::collections::HashSet::new();
+    for (listed, path) in scan.files {
+        check(cancelled)?;
+        if !seen.insert(canonical(&path)) {
+            continue;
         }
-        found.paths = unique;
+        #[cfg(windows)]
+        if let Ok(Some(identity)) = import_file_id(&path)
+            && !identities.insert(identity)
+        {
+            continue;
+        }
+        found.listed.push(listed);
+        found.paths.push(path);
     }
     Ok(found)
 }
@@ -1229,7 +1346,7 @@ const MANY_WINDOWS: usize = 20;
 fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
     // With no folder involved there is nothing to search when at most one
     // supported file was chosen, so no progress window comes up for it.
-    if !inputs.iter().any(|path| path.is_dir()) {
+    if !inputs.iter().any(|path| path.is_dir() || is_shortcut(path)) {
         let mut files = inputs.iter().filter(|path| is_supported_file(path));
         match (files.next(), files.next()) {
             (None, _) => {
@@ -1249,7 +1366,11 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
     }) else {
         return;
     };
-    let FoundAudio { paths, problems } = match result {
+    let FoundAudio {
+        paths,
+        listed,
+        problems,
+    } = match result {
         Ok(found) => found,
         Err(error) => {
             show_error(
@@ -1263,7 +1384,7 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
         let mut message = "No MP3, MP2, or AAC files were found.".to_string();
         if !problems.is_empty() {
             message.push_str(&format!(
-                "\n\nThese could not be read:\n{}",
+                "\n\nThese were skipped:\n{}",
                 problems_text(&problems)
             ));
         }
@@ -1275,7 +1396,7 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
             show_error(
                 parent,
                 &format!(
-                    "One audio file was found and will be opened. These could not be read:\n{}",
+                    "One audio file was found and will be opened. These were skipped:\n{}",
                     problems_text(&problems)
                 ),
             );
@@ -1287,9 +1408,13 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
         String::new()
     } else {
         format!(
-            "These could not be read, and any audio in them is not included:\n{}\n\n",
+            "These were skipped, and any audio in them is not included:\n{}\n\n",
             problems_text(&problems)
         )
+    };
+    let through = match paths.iter().zip(&listed).filter(|(a, b)| a != b).count() {
+        0 => String::new(),
+        count => format!(", {count} of them through shortcuts"),
     };
     let previous_focus = focus::capture(parent);
     let answer = message_box(
@@ -1298,13 +1423,13 @@ fn open_paths(parent: Window, inputs: Vec<PathBuf>, session: &Session) {
         Buttons::YesNoCancel,
         "Open multiple audio files",
         &format!(
-            "{unread}Found {} supported audio files. Combine them into one editing window with a CUE track for each file?\n\nYes: Combine in natural filename order.\nNo: Open individual windows.\nCancel: Do nothing.\n\nExisting CUE sheets are not imported when combining. Their ordering and titles will be replaced by filename order and one track per file. Directory links and junctions are skipped.\n\nNo original files will be modified.",
+            "{unread}Found {} supported audio files{through}. Combine them into one editing window with a CUE track for each file?\n\nYes: Combine in natural filename order.\nNo: Open individual windows.\nCancel: Do nothing.\n\nExisting CUE sheets are not imported when combining. Their ordering and titles will be replaced by filename order and one track per file.\n\nNo original files will be modified.",
             paths.len()
         ),
     );
     focus::restore(previous_focus, &parent);
     match answer {
-        Answer::Yes => open_combined(parent, paths, session),
+        Answer::Yes => open_combined(parent, paths, &listed, session),
         Answer::No => {
             if paths.len() > MANY_WINDOWS {
                 let previous_focus = focus::capture(parent);
@@ -1451,8 +1576,8 @@ fn combined_path(paths: &[PathBuf]) -> PathBuf {
     first.with_file_name(format!("{title}.{extension}"))
 }
 
-fn open_combined(parent: Window, paths: Vec<PathBuf>, session: &Session) {
-    let path = combined_path(&paths);
+fn open_combined(parent: Window, paths: Vec<PathBuf>, listed: &[PathBuf], session: &Session) {
+    let path = combined_path(listed);
     let document = session.opening_document();
     match import_task(parent, "Combining audio files", move |cancelled| {
         build_combined(&paths, &cancelled)
@@ -5207,10 +5332,74 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success());
+        let scan = |path: &Path| {
+            super::collect_audio_paths_cancel(
+                vec![path.into()],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        let found = scan(&scanned);
+        assert_eq!(found.paths, vec![scanned.join("inside.mp3")]);
+        assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+        assert!(found.problems[0].contains("junction"));
+        // Chosen directly, the same link is followed.
+        assert_eq!(scan(&scanned.join("junction")).paths.len(), 1);
+    }
+
+    #[cfg(windows)]
+    fn make_shortcut(shortcut: &Path, target: &Path) {
+        let made = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK); $s.TargetPath = $env:LNK_TARGET; $s.Save()")
+            .env("LNK", shortcut)
+            .env("LNK_TARGET", target)
+            .output()
+            .unwrap();
+        assert!(made.status.success() && shortcut.exists(), "{made:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn batch_import_follows_shortcuts_to_audio_and_reports_the_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let scanned = directory.path().join("scanned");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::create_dir(&scanned).unwrap();
+        let real = scanned.join("01.mp3");
+        let target = elsewhere.join("zz last by its own name.mp3");
+        let last = scanned.join("03.mp3");
+        for (path, bytes) in [(&real, "one"), (&target, "two"), (&last, "three")] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(elsewhere.join("notes.txt"), "notes").unwrap();
+        make_shortcut(&scanned.join("02 - Shortcut.lnk"), &target);
+        make_shortcut(&scanned.join("again.lnk"), &real);
+        make_shortcut(&scanned.join("folder.lnk"), &elsewhere);
+        make_shortcut(&scanned.join("broken.lnk"), &elsewhere.join("gone.mp3"));
+        make_shortcut(&scanned.join("text.lnk"), &elsewhere.join("notes.txt"));
+        let scan = |path: std::path::PathBuf| {
+            super::collect_audio_paths_cancel(
+                vec![path],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        let found = scan(scanned.clone());
+        // Ordered by the shortcut's name, and no file is listed twice.
+        assert_eq!(found.paths, vec![real, target.clone(), last]);
+        assert_eq!(found.listed[1], scanned.join("02 - Shortcut.mp3"));
+        assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
+        for name in ["folder.lnk", "broken.lnk"] {
+            assert!(found.problems.iter().any(|problem| problem.contains(name)));
+        }
+        // A shortcut copied on its own is followed, to a file or a folder.
         assert_eq!(
-            super::collect_audio_paths(vec![scanned.clone()]).unwrap(),
-            vec![scanned.join("inside.mp3")]
+            scan(scanned.join("02 - Shortcut.lnk")).paths,
+            vec![target.clone()]
         );
+        assert_eq!(scan(scanned.join("folder.lnk")).paths, vec![target]);
     }
 
     #[test]

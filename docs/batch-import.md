@@ -1,6 +1,6 @@
 # Batch audio import
 
-File > Open Audio and Open Audio Files from Clipboard share a batch import flow. Clipboard folders are expanded recursively for MP3, MP2 and AAC files. Symbolic links and junctions inside folders are skipped, traversal is bounded to 32 levels, and duplicate paths/hard links are removed. A folder that cannot be read is listed in the prompt and the rest of the import continues; an audio file that cannot be read is named when it is opened or combined. Natural ordering compares path components so disc folders stay together.
+File > Open Audio and Open Audio Files from Clipboard share a batch import flow. Clipboard folders are expanded recursively for MP3, MP2 and AAC files. Explorer shortcuts and symbolic links to audio files are followed, and a shortcut takes its place in the order by its own name. Shortcuts, symbolic links and junctions to folders are followed when chosen directly; inside a folder they are listed in the prompt as skipped, as are broken shortcuts; traversal is bounded to 32 levels, and duplicate paths/hard links are removed. A folder that cannot be read is listed in the prompt and the rest of the import continues; an audio file that cannot be read is named when it is opened or combined. Natural ordering compares path components so disc folders stay together.
 
 For multiple files, the native Yes/No/Cancel prompt offers:
 
